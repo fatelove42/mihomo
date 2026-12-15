@@ -195,7 +195,16 @@ func NatTable() C.NatTable {
 
 // Rules return all rules
 func Rules() []C.Rule {
+	configMux.RLock()
+	defer configMux.RUnlock()
 	return rules
+}
+
+// SubRules return all sub-rules
+func SubRules() map[string][]C.Rule {
+	configMux.RLock()
+	defer configMux.RUnlock()
+	return subRules
 }
 
 func Listeners() map[string]C.InboundListener {

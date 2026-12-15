@@ -1,7 +1,10 @@
 package hub
 
 import (
+	"os"
+
 	"github.com/metacubex/mihomo/config"
+	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/hub/route"
 	"github.com/metacubex/mihomo/log"
@@ -86,10 +89,15 @@ func applyRoute(cfg *config.Config) {
 func Parse(configBytes []byte, options ...Option) error {
 	var cfg *config.Config
 	var err error
+	var sourcePath string
+	var sourceBytes []byte
 
 	if len(configBytes) != 0 {
+		sourceBytes = configBytes
 		cfg, err = executor.ParseWithBytes(configBytes)
 	} else {
+		sourcePath = C.Path.Config()
+		sourceBytes, _ = os.ReadFile(sourcePath)
 		cfg, err = executor.Parse()
 	}
 
@@ -101,6 +109,7 @@ func Parse(configBytes []byte, options ...Option) error {
 		option(cfg)
 	}
 
+	executor.SetActiveConfigSource(sourcePath, sourceBytes)
 	ApplyConfig(cfg)
 	return nil
 }

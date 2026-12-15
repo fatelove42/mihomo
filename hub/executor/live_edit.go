@@ -1,0 +1,679 @@
+package executor
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+
+	"github.com/metacubex/mihomo/component/resolver"
+	"github.com/metacubex/mihomo/config"
+	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/tunnel"
+)
+
+var (
+	ErrConflict       = errors.New("configuration has changed concurrently; please reload and retry")
+	ErrNotPersistable = errors.New("configuration cannot be persisted to local file")
+	ErrValidation     = errors.New("validation failed")
+)
+
+var (
+	editMux          sync.Mutex
+	configSourceMux  sync.RWMutex
+	activeConfigPath string
+	activeRawBytes   []byte
+)
+
+// SetActiveConfigSource records the currently loaded configuration source for live editing.
+func SetActiveConfigSource(path string, rawBytes []byte) {
+	configSourceMux.Lock()
+	defer configSourceMux.Unlock()
+
+	if path != "" {
+		activeConfigPath = C.Path.Resolve(path)
+	} else {
+		activeConfigPath = ""
+	}
+	if len(rawBytes) > 0 {
+		activeRawBytes = append([]byte(nil), rawBytes...)
+	} else {
+		activeRawBytes = nil
+	}
+}
+
+type RawRulesState struct {
+	Rules       []string `json:"rules"`
+	Editable    bool     `json:"editable"`
+	Persistable bool     `json:"persistable"`
+	Path        string   `json:"path,omitempty"`
+	Hash        string   `json:"hash"`
+	Reason      string   `json:"reason,omitempty"`
+	Count       int      `json:"count"`
+}
+
+type InsertRuleRequest struct {
+	Rule        string `json:"rule"`
+	Position    string `json:"position"` // "top" | "before_index" | "before_match" | "bottom"
+	Index       int    `json:"index"`
+	Deduplicate bool   `json:"deduplicate"`
+	Persist     *bool  `json:"persist"`
+}
+
+type InsertRuleResult struct {
+	RawRulesState
+	Inserted bool `json:"inserted"`
+	Moved    bool `json:"moved"`
+	Index    int  `json:"index"`
+}
+
+type DNSPoliciesState struct {
+	config.DNSPoliciesSnapshot
+	Editable    bool   `json:"editable"`
+	Persistable bool   `json:"persistable"`
+	Path        string `json:"path,omitempty"`
+	Hash        string `json:"hash"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+type UpdateDNSPoliciesRequest struct {
+	NameServerPolicy *[]config.NameServerPolicyEntry `json:"nameserverPolicy,omitempty"`
+	FakeIPFilter     *[]string                       `json:"fakeIpFilter,omitempty"`
+	Hosts            *[]config.HostEntry             `json:"hosts,omitempty"`
+	Persist          *bool                           `json:"persist,omitempty"`
+	ClearCache       *bool                           `json:"clearCache,omitempty"`
+	Hash             string                          `json:"hash,omitempty"`
+}
+
+type QuickDNSPolicyRequest struct {
+	Kind       string   `json:"kind"` // "nameserver-policy" | "fake-ip-filter" | "hosts"
+	Pattern    string   `json:"pattern"`
+	Values     []string `json:"values,omitempty"`
+	Position   string   `json:"position,omitempty"` // "top" | "bottom"
+	Replace    bool     `json:"replace"`
+	Persist    *bool    `json:"persist,omitempty"`
+	ClearCache *bool    `json:"clearCache,omitempty"`
+}
+
+func resolveConfigSource() (path string, buf []byte, persistable bool, reason string) {
+	configSourceMux.RLock()
+	cfgPath := activeConfigPath
+	memBytes := append([]byte(nil), activeRawBytes...)
+	configSourceMux.RUnlock()
+
+	if cfgPath == "" {
+		return "", memBytes, false, "configuration was loaded from memory/stdin and has no local file path"
+	}
+	defaultCfgPath := C.Path.Resolve(C.Path.Config())
+	if cfgPath != defaultCfgPath && !C.Path.IsSafePath(cfgPath) {
+		return cfgPath, memBytes, false, C.Path.ErrNotSafePath(cfgPath).Error()
+	}
+
+	diskBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return cfgPath, memBytes, false, err.Error()
+	}
+	if config.IsAgeEncrypted(diskBytes) {
+		return cfgPath, diskBytes, false, "configuration file is age-encrypted and cannot be overwritten in plaintext"
+	}
+
+	return cfgPath, diskBytes, true, ""
+}
+
+func formatRuleFallback(rule C.Rule) string {
+	if rw, ok := rule.(C.RuleWrapper); ok {
+		if raw := rw.Raw(); raw != "" {
+			return raw
+		}
+		rule = rw.Unwrap()
+	}
+	tp := strings.ToUpper(rule.RuleType().String())
+	if rule.RuleType() == C.MATCH {
+		return "MATCH," + rule.Adapter()
+	}
+	if rule.Payload() == "" {
+		return fmt.Sprintf("%s,%s", tp, rule.Adapter())
+	}
+	return fmt.Sprintf("%s,%s,%s", tp, rule.Payload(), rule.Adapter())
+}
+
+func currentLiveRawRules() []string {
+	rawRules := tunnel.Rules()
+	out := make([]string, 0, len(rawRules))
+	for _, r := range rawRules {
+		out = append(out, formatRuleFallback(r))
+	}
+	return out
+}
+
+func rulesStateHash(fileBuf []byte, persistable bool, rules []string) string {
+	if persistable && len(fileBuf) > 0 {
+		return config.ContentHash(fileBuf)
+	}
+	return config.ContentHash([]byte(strings.Join(rules, "\n")))
+}
+
+// GetRawRules returns the live raw rule list along with edit/persist metadata.
+func GetRawRules() *RawRulesState {
+	editMux.Lock()
+	defer editMux.Unlock()
+
+	path, buf, persistable, reason := resolveConfigSource()
+	rules := currentLiveRawRules()
+	return &RawRulesState{
+		Rules:       rules,
+		Editable:    true,
+		Persistable: persistable,
+		Path:        path,
+		Hash:        rulesStateHash(buf, persistable, rules),
+		Reason:      reason,
+		Count:       len(rules),
+	}
+}
+
+func updateLiveRulesLocked(rules []string, persist bool, expectedHash string) (*RawRulesState, error) {
+	path, fileBuf, persistable, reason := resolveConfigSource()
+	curRules := currentLiveRawRules()
+	curHash := rulesStateHash(fileBuf, persistable, curRules)
+
+	if expectedHash != "" && expectedHash != curHash {
+		return nil, ErrConflict
+	}
+	if persist && !persistable {
+		return nil, fmt.Errorf("%w: %s", ErrNotPersistable, reason)
+	}
+
+	cleaned := make([]string, 0, len(rules))
+	for _, r := range rules {
+		r = strings.TrimSpace(r)
+		if r != "" {
+			cleaned = append(cleaned, r)
+		}
+	}
+
+	proxies := tunnel.Proxies()
+	ruleProviders := tunnel.RuleProviders()
+	subRules := tunnel.SubRules()
+
+	parsedRules, err := config.ParseRules(cleaned, proxies, ruleProviders, subRules, "rules")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+
+	var newFileBuf []byte
+	if persist {
+		newFileBuf, err = config.PatchYAMLRules(fileBuf, cleaned)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+		}
+		if err = config.AtomicWriteFile(path, newFileBuf, 0o644); err != nil {
+			return nil, err
+		}
+		configSourceMux.Lock()
+		activeRawBytes = append([]byte(nil), newFileBuf...)
+		configSourceMux.Unlock()
+	} else {
+		configSourceMux.Lock()
+		if len(activeRawBytes) > 0 && !config.IsAgeEncrypted(activeRawBytes) {
+			if patched, patchErr := config.PatchYAMLRules(activeRawBytes, cleaned); patchErr == nil {
+				activeRawBytes = patched
+			}
+		}
+		configSourceMux.Unlock()
+	}
+
+	tunnel.UpdateRules(parsedRules, subRules, ruleProviders)
+
+	newHash := rulesStateHash(newFileBuf, persist, cleaned)
+	if !persist {
+		newHash = rulesStateHash(fileBuf, persistable, cleaned)
+	}
+	return &RawRulesState{
+		Rules:       cleaned,
+		Editable:    true,
+		Persistable: persistable,
+		Path:        path,
+		Hash:        newHash,
+		Reason:      reason,
+		Count:       len(cleaned),
+	}, nil
+}
+
+// UpdateLiveRules validates, optionally persists to config.yaml, and hot-applies the full rules list.
+func UpdateLiveRules(rules []string, persist bool, expectedHash string) (*RawRulesState, error) {
+	editMux.Lock()
+	defer editMux.Unlock()
+	return updateLiveRulesLocked(rules, persist, expectedHash)
+}
+
+// InsertLiveRule atomically inserts (or promotes when deduplicating) a single rule and hot-applies it.
+func InsertLiveRule(req InsertRuleRequest) (*InsertRuleResult, error) {
+	editMux.Lock()
+	defer editMux.Unlock()
+
+	rule := strings.TrimSpace(req.Rule)
+	if rule == "" {
+		return nil, fmt.Errorf("%w: rule cannot be empty", ErrValidation)
+	}
+
+	persist := true
+	if req.Persist != nil {
+		persist = *req.Persist
+	}
+
+	curRules := currentLiveRawRules()
+	targetIdx := 0
+
+	switch strings.ToLower(strings.TrimSpace(req.Position)) {
+	case "", "top":
+		targetIdx = 0
+	case "bottom":
+		targetIdx = len(curRules)
+	case "before_match":
+		targetIdx = len(curRules)
+		for i, r := range curRules {
+			if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(r)), "MATCH,") {
+				targetIdx = i
+				break
+			}
+		}
+	case "before_index":
+		targetIdx = req.Index
+		if targetIdx < 0 {
+			targetIdx = 0
+		}
+		if targetIdx > len(curRules) {
+			targetIdx = len(curRules)
+		}
+	default:
+		return nil, fmt.Errorf("%w: unsupported position %q", ErrValidation, req.Position)
+	}
+
+	moved := false
+	existingIdx := -1
+	if req.Deduplicate {
+		for i, r := range curRules {
+			if strings.TrimSpace(r) == rule {
+				existingIdx = i
+				break
+			}
+		}
+	}
+
+	if existingIdx >= 0 {
+		// Already at target position (or adjacent no-op)
+		if existingIdx == targetIdx || (existingIdx+1 == targetIdx) {
+			path, fileBuf, persistable, reason := resolveConfigSource()
+			return &InsertRuleResult{
+				RawRulesState: RawRulesState{
+					Rules:       curRules,
+					Editable:    true,
+					Persistable: persistable,
+					Path:        path,
+					Hash:        rulesStateHash(fileBuf, persistable, curRules),
+					Reason:      reason,
+					Count:       len(curRules),
+				},
+				Inserted: false,
+				Moved:    false,
+				Index:    existingIdx,
+			}, nil
+		}
+		// Remove existing duplicate and adjust target index
+		curRules = append(curRules[:existingIdx], curRules[existingIdx+1:]...)
+		if existingIdx < targetIdx {
+			targetIdx--
+		}
+		moved = true
+	}
+
+	nextRules := make([]string, 0, len(curRules)+1)
+	nextRules = append(nextRules, curRules[:targetIdx]...)
+	nextRules = append(nextRules, rule)
+	nextRules = append(nextRules, curRules[targetIdx:]...)
+
+	state, err := updateLiveRulesLocked(nextRules, persist, "")
+	if err != nil {
+		return nil, err
+	}
+
+	return &InsertRuleResult{
+		RawRulesState: *state,
+		Inserted:      !moved,
+		Moved:         moved,
+		Index:         targetIdx,
+	}, nil
+}
+
+func loadBaseConfigBytes() (path string, baseBytes []byte, persistable bool, reason string, err error) {
+	path, buf, persistable, reason := resolveConfigSource()
+	if len(buf) == 0 {
+		return path, nil, persistable, reason, errors.New("active raw configuration is unavailable")
+	}
+	return path, buf, persistable, reason, nil
+}
+
+// GetDNSPolicies returns the current DNS policies (nameserver-policy, fake-ip-filter, hosts) and metadata.
+func GetDNSPolicies() (*DNSPoliciesState, error) {
+	editMux.Lock()
+	defer editMux.Unlock()
+
+	path, baseBytes, persistable, reason, err := loadBaseConfigBytes()
+	if err != nil {
+		return nil, err
+	}
+
+	rawCfg, err := config.UnmarshalRawConfig(baseBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	snap := config.ExtractDNSPolicies(baseBytes, rawCfg)
+	return &DNSPoliciesState{
+		DNSPoliciesSnapshot: snap,
+		Editable:            true,
+		Persistable:         persistable,
+		Path:                path,
+		Hash:                config.ContentHash(baseBytes),
+		Reason:              reason,
+	}, nil
+}
+
+func sanitizeNameServerPolicyEntries(entries []config.NameServerPolicyEntry) ([]config.NameServerPolicyEntry, error) {
+	out := make([]config.NameServerPolicyEntry, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	for i, e := range entries {
+		pattern := strings.TrimSpace(e.Pattern)
+		if pattern == "" {
+			return nil, fmt.Errorf("nameserver-policy[%d]: pattern cannot be empty", i)
+		}
+		if _, dup := seen[pattern]; dup {
+			return nil, fmt.Errorf("nameserver-policy[%d]: duplicate pattern %q", i, pattern)
+		}
+		servers := make([]string, 0, len(e.Servers))
+		for _, s := range e.Servers {
+			s = strings.TrimSpace(s)
+			if s != "" {
+				servers = append(servers, s)
+			}
+		}
+		if len(servers) == 0 {
+			return nil, fmt.Errorf("nameserver-policy[%d] [%s]: servers cannot be empty", i, pattern)
+		}
+		seen[pattern] = struct{}{}
+		out = append(out, config.NameServerPolicyEntry{Pattern: pattern, Servers: servers})
+	}
+	return out, nil
+}
+
+func sanitizeHostEntries(entries []config.HostEntry) ([]config.HostEntry, error) {
+	out := make([]config.HostEntry, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	for i, e := range entries {
+		domain := strings.TrimSpace(e.Domain)
+		if domain == "" {
+			return nil, fmt.Errorf("hosts[%d]: domain cannot be empty", i)
+		}
+		if _, dup := seen[domain]; dup {
+			return nil, fmt.Errorf("hosts[%d]: duplicate domain %q", i, domain)
+		}
+		vals := make([]string, 0, len(e.Values))
+		for _, v := range e.Values {
+			v = strings.TrimSpace(v)
+			if v != "" {
+				vals = append(vals, v)
+			}
+		}
+		if len(vals) == 0 {
+			return nil, fmt.Errorf("hosts[%d] [%s]: values cannot be empty", i, domain)
+		}
+		seen[domain] = struct{}{}
+		out = append(out, config.HostEntry{Domain: domain, Values: vals})
+	}
+	return out, nil
+}
+
+func sanitizeStringSlice(list []string) []string {
+	out := make([]string, 0, len(list))
+	for _, s := range list {
+		s = strings.TrimSpace(s)
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func updateDNSPoliciesLocked(req UpdateDNSPoliciesRequest) (*DNSPoliciesState, error) {
+	path, baseBytes, persistable, reason, err := loadBaseConfigBytes()
+	if err != nil {
+		return nil, err
+	}
+
+	curHash := config.ContentHash(baseBytes)
+	if req.Hash != "" && req.Hash != curHash {
+		return nil, ErrConflict
+	}
+
+	persist := true
+	if req.Persist != nil {
+		persist = *req.Persist
+	}
+	if persist && !persistable {
+		return nil, fmt.Errorf("%w: %s", ErrNotPersistable, reason)
+	}
+
+	clearCache := true
+	if req.ClearCache != nil {
+		clearCache = *req.ClearCache
+	}
+
+	rawCfg, err := config.UnmarshalRawConfig(baseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+
+	var patch config.DNSPolicyPatch
+
+	if req.NameServerPolicy != nil {
+		cleanNSP, err := sanitizeNameServerPolicyEntries(*req.NameServerPolicy)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+		}
+		rawCfg.DNS.NameServerPolicy = config.BuildOrderedNameServerPolicy(cleanNSP)
+		patch.NameServerPolicy = &cleanNSP
+	}
+
+	if req.FakeIPFilter != nil {
+		cleanFilter := sanitizeStringSlice(*req.FakeIPFilter)
+		rawCfg.DNS.FakeIPFilter = cleanFilter
+		patch.FakeIPFilter = &cleanFilter
+	}
+
+	if req.Hosts != nil {
+		cleanHosts, err := sanitizeHostEntries(*req.Hosts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+		}
+		rawCfg.Hosts = config.BuildHostsMap(cleanHosts)
+		patch.Hosts = &cleanHosts
+	}
+
+	// Validate parsed hosts & DNS strictly before persisting or applying
+	newHosts, err := config.ParseHosts(rawCfg)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+
+	config.ParseIPV6(rawCfg)
+	ruleProviders := tunnel.RuleProviders()
+	var newDNS *config.DNS
+	if req.NameServerPolicy != nil || req.FakeIPFilter != nil {
+		newDNS, err = config.ParseDNS(rawCfg, ruleProviders)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+		}
+	}
+
+	var nextBytes []byte
+	if persist {
+		nextBytes, err = config.PatchYAMLDNSPolicies(baseBytes, patch)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+		}
+		if err = config.AtomicWriteFile(path, nextBytes, 0o644); err != nil {
+			return nil, err
+		}
+		configSourceMux.Lock()
+		activeRawBytes = append([]byte(nil), nextBytes...)
+		configSourceMux.Unlock()
+	} else {
+		if !config.IsAgeEncrypted(baseBytes) {
+			if patched, patchErr := config.PatchYAMLDNSPolicies(baseBytes, patch); patchErr == nil {
+				nextBytes = patched
+				configSourceMux.Lock()
+				activeRawBytes = append([]byte(nil), patched...)
+				configSourceMux.Unlock()
+			}
+		}
+		if len(nextBytes) == 0 {
+			nextBytes = baseBytes
+		}
+	}
+
+	// Hot-apply only Hosts and DNS without disrupting proxies, listeners, or TUN
+	mux.Lock()
+	if req.Hosts != nil {
+		updateHosts(newHosts)
+	}
+	if newDNS != nil && newDNS.Enable {
+		updateDNS(newDNS, !resolver.DisableIPv6)
+	}
+	if clearCache {
+		resolver.ClearCache()
+	}
+	mux.Unlock()
+
+	snap := config.ExtractDNSPolicies(nextBytes, rawCfg)
+	return &DNSPoliciesState{
+		DNSPoliciesSnapshot: snap,
+		Editable:            true,
+		Persistable:         persistable,
+		Path:                path,
+		Hash:                config.ContentHash(nextBytes),
+		Reason:              reason,
+	}, nil
+}
+
+// UpdateDNSPolicies validates, persists, and hot-applies DNS policy changes.
+func UpdateDNSPolicies(req UpdateDNSPoliciesRequest) (*DNSPoliciesState, error) {
+	editMux.Lock()
+	defer editMux.Unlock()
+	return updateDNSPoliciesLocked(req)
+}
+
+// QuickAddDNSPolicy atomically inserts or updates a single DNS policy entry (nameserver-policy / fake-ip-filter / hosts).
+func QuickAddDNSPolicy(req QuickDNSPolicyRequest) (*DNSPoliciesState, error) {
+	editMux.Lock()
+	defer editMux.Unlock()
+
+	_, baseBytes, _, _, err := loadBaseConfigBytes()
+	if err != nil {
+		return nil, err
+	}
+	rawCfg, err := config.UnmarshalRawConfig(baseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+
+	snap := config.ExtractDNSPolicies(baseBytes, rawCfg)
+	pattern := strings.TrimSpace(req.Pattern)
+	if pattern == "" {
+		return nil, fmt.Errorf("%w: pattern/domain cannot be empty", ErrValidation)
+	}
+
+	updateReq := UpdateDNSPoliciesRequest{
+		Persist:    req.Persist,
+		ClearCache: req.ClearCache,
+	}
+
+	pos := strings.ToLower(strings.TrimSpace(req.Position))
+	switch strings.ToLower(strings.TrimSpace(req.Kind)) {
+	case "nameserver-policy":
+		vals := sanitizeStringSlice(req.Values)
+		if len(vals) == 0 {
+			return nil, fmt.Errorf("%w: nameservers cannot be empty", ErrValidation)
+		}
+		entries := append([]config.NameServerPolicyEntry(nil), snap.NameServerPolicy...)
+		idx := -1
+		for i, e := range entries {
+			if e.Pattern == pattern {
+				idx = i
+				break
+			}
+		}
+		entry := config.NameServerPolicyEntry{Pattern: pattern, Servers: vals}
+		if idx >= 0 {
+			if !req.Replace {
+				return nil, fmt.Errorf("%w: nameserver-policy for %q already exists", ErrValidation, pattern)
+			}
+			entries = append(entries[:idx], entries[idx+1:]...)
+		}
+		if pos == "bottom" {
+			entries = append(entries, entry)
+		} else {
+			entries = append([]config.NameServerPolicyEntry{entry}, entries...)
+		}
+		updateReq.NameServerPolicy = &entries
+
+	case "fake-ip-filter":
+		list := append([]string(nil), snap.FakeIPFilter...)
+		exists := false
+		for _, item := range list {
+			if item == pattern {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			if pos == "top" {
+				list = append([]string{pattern}, list...)
+			} else {
+				list = append(list, pattern)
+			}
+		}
+		updateReq.FakeIPFilter = &list
+
+	case "hosts":
+		vals := sanitizeStringSlice(req.Values)
+		if len(vals) == 0 {
+			return nil, fmt.Errorf("%w: host values cannot be empty", ErrValidation)
+		}
+		entries := append([]config.HostEntry(nil), snap.Hosts...)
+		idx := -1
+		for i, e := range entries {
+			if e.Domain == pattern {
+				idx = i
+				break
+			}
+		}
+		entry := config.HostEntry{Domain: pattern, Values: vals}
+		if idx >= 0 {
+			if !req.Replace {
+				return nil, fmt.Errorf("%w: host entry for %q already exists", ErrValidation, pattern)
+			}
+			entries[idx] = entry
+		} else if pos == "top" {
+			entries = append([]config.HostEntry{entry}, entries...)
+		} else {
+			entries = append(entries, entry)
+		}
+		updateReq.Hosts = &entries
+
+	default:
+		return nil, fmt.Errorf("%w: unsupported dns policy kind %q", ErrValidation, req.Kind)
+	}
+
+	return updateDNSPoliciesLocked(updateReq)
+}

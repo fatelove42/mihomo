@@ -150,6 +150,9 @@ type RuleWrapper interface {
 
 	// Unwrap return Rule
 	Unwrap() Rule
+
+	// Raw return original rule definition string when available
+	Raw() string
 }
 
 type RuleMatchHelper struct {

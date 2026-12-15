@@ -153,6 +153,8 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	if len(m.Question) == 0 {
 		return nil, errors.New("should have one question at least")
 	}
+	start := time.Now()
+	obs := getDNSObserveState(ctx)
 	continueFetch := false
 	defer func() {
 		if continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
@@ -177,9 +179,18 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 			// updating TTL by subtracting common delta time from each DNS record
 			updateMsgTTL(msg, uint32(time.Until(expireTime).Seconds()))
 		}
+		if obs != nil {
+			obs.cacheHit.Store(true)
+		} else {
+			recordDNSQuery("internal", "cache", m, msg, nil, time.Since(start))
+		}
 		return
 	}
-	return r.exchangeWithoutCache(ctx, m)
+	msg, err = r.exchangeWithoutCache(ctx, m)
+	if obs == nil {
+		recordDNSQuery("internal", "raw", m, msg, err, time.Since(start))
+	}
+	return msg, err
 }
 
 // ExchangeWithoutCache a batch of dns request, and it do NOT GET from cache

@@ -2,6 +2,7 @@ package route
 
 import (
 	"net/netip"
+	"os"
 	"path/filepath"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
@@ -416,9 +417,12 @@ func updateConfigs(w http.ResponseWriter, r *http.Request) {
 	force := r.URL.Query().Get("force") == "true"
 	var cfg *config.Config
 	var err error
+	var sourcePath string
+	var sourceBytes []byte
 
 	if req.Payload != "" {
-		cfg, err = executor.ParseWithBytes([]byte(req.Payload))
+		sourceBytes = []byte(req.Payload)
+		cfg, err = executor.ParseWithBytes(sourceBytes)
 		if err != nil {
 			render.Status(r, http.StatusBadRequest)
 			render.JSON(w, r, newError(err.Error()))
@@ -441,6 +445,8 @@ func updateConfigs(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		sourcePath = req.Path
+		sourceBytes, _ = os.ReadFile(req.Path)
 		cfg, err = executor.ParseWithPath(req.Path)
 		if err != nil {
 			render.Status(r, http.StatusBadRequest)
@@ -449,6 +455,7 @@ func updateConfigs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	executor.SetActiveConfigSource(sourcePath, sourceBytes)
 	executor.ApplyConfig(cfg, force)
 	render.NoContent(w, r)
 }

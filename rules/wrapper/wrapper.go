@@ -9,6 +9,7 @@ import (
 
 type RuleWrapper struct {
 	C.Rule
+	raw       string
 	disabled  atomic.Bool
 	hitCount  atomic.Uint64
 	hitAt     atomicTime
@@ -44,6 +45,10 @@ func (r *RuleWrapper) Unwrap() C.Rule {
 	return r.Rule
 }
 
+func (r *RuleWrapper) Raw() string {
+	return r.raw
+}
+
 func (r *RuleWrapper) Hit() {
 	r.hitCount.Add(1)
 	r.hitAt.Store(time.Now())
@@ -68,7 +73,11 @@ func (r *RuleWrapper) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (boo
 }
 
 func NewRuleWrapper(rule C.Rule) C.RuleWrapper {
-	return &RuleWrapper{Rule: rule}
+	return NewRuleWrapperWithRaw(rule, "")
+}
+
+func NewRuleWrapperWithRaw(rule C.Rule, raw string) C.RuleWrapper {
+	return &RuleWrapper{Rule: rule, raw: raw}
 }
 
 // atomicTime is a wrapper of [atomic.Int64] to provide atomic time storage.

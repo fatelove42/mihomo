@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/metacubex/mihomo/component/resolver"
 	icontext "github.com/metacubex/mihomo/context"
@@ -19,7 +20,16 @@ func (s *Service) ServeMsg(ctx context.Context, msg *D.Msg) (*D.Msg, error) {
 		return nil, errors.New("at least one question is required")
 	}
 
-	r, err := s.handler(icontext.NewDNSContext(ctx), msg)
+	start := time.Now()
+	observedCtx, obs := withDNSObserved(ctx)
+	dnsCtx := icontext.NewDNSContext(observedCtx)
+
+	r, err := s.handler(dnsCtx, msg)
+	dnsType := dnsCtx.Type()
+	if dnsType == icontext.DNSTypeRaw && obs.cacheHit.Load() {
+		dnsType = "cache"
+	}
+	recordDNSQuery("inbound", dnsType, msg, r, err, time.Since(start))
 	if err != nil {
 		return r, err
 	}

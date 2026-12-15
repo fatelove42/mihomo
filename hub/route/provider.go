@@ -2,9 +2,12 @@ package route
 
 import (
 	"context"
+	"errors"
+	"io"
 
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
+	RP "github.com/metacubex/mihomo/rules/provider"
 	"github.com/metacubex/mihomo/tunnel"
 
 	"github.com/metacubex/chi"
@@ -116,6 +119,11 @@ func ruleProviderRouter() http.Handler {
 	r.Route("/{name}", func(r chi.Router) {
 		r.Use(parseRuleProviderName, findRuleProviderByName)
 		r.Put("/", updateRuleProvider)
+		r.Get("/content", getRuleProviderContent)
+		if !embedMode {
+			r.Put("/content", updateRuleProviderContent)
+			r.Post("/items", appendRuleProviderItems)
+		}
 	})
 	return r
 }
@@ -135,6 +143,110 @@ func updateRuleProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	render.NoContent(w, r)
+}
+
+func writeProviderEditError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, RP.ErrProviderConflict):
+		render.Status(r, http.StatusConflict)
+	case errors.Is(err, RP.ErrProviderNotEditable):
+		render.Status(r, http.StatusBadRequest)
+	default:
+		render.Status(r, http.StatusBadRequest)
+	}
+	render.JSON(w, r, newError(err.Error()))
+}
+
+func getRuleProviderContent(w http.ResponseWriter, r *http.Request) {
+	provider := r.Context().Value(CtxKeyProvider).(P.RuleProvider)
+	editable, ok := provider.(RP.EditableRuleProvider)
+	if !ok || !editable.Editable() {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, newError(RP.ErrProviderNotEditable.Error()))
+		return
+	}
+	content, err := editable.GetContent()
+	if err != nil {
+		writeProviderEditError(w, r, err)
+		return
+	}
+	if embedMode {
+		content.Editable = false
+	}
+	render.JSON(w, r, content)
+}
+
+func updateRuleProviderContent(w http.ResponseWriter, r *http.Request) {
+	provider := r.Context().Value(CtxKeyProvider).(P.RuleProvider)
+	editable, ok := provider.(RP.EditableRuleProvider)
+	if !ok || !editable.Editable() {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, newError(RP.ErrProviderNotEditable.Error()))
+		return
+	}
+
+	var req struct {
+		Content *string  `json:"content"`
+		Items   []string `json:"items"`
+		Hash    string   `json:"hash"`
+	}
+	if err := render.DecodeJSON(io.LimitReader(r.Body, maxRuleEditBodyBytes), &req); err != nil {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, ErrBadRequest)
+		return
+	}
+
+	var (
+		res *RP.RuleProviderContent
+		err error
+	)
+	if req.Content != nil {
+		res, err = editable.UpdateRawContent(*req.Content, req.Hash)
+	} else {
+		res, err = editable.UpdateItems(req.Items, req.Hash)
+	}
+	if err != nil {
+		writeProviderEditError(w, r, err)
+		return
+	}
+
+	render.JSON(w, r, res)
+}
+
+func appendRuleProviderItems(w http.ResponseWriter, r *http.Request) {
+	provider := r.Context().Value(CtxKeyProvider).(P.RuleProvider)
+	editable, ok := provider.(RP.EditableRuleProvider)
+	if !ok || !editable.Editable() {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, newError(RP.ErrProviderNotEditable.Error()))
+		return
+	}
+
+	var req struct {
+		Items       []string `json:"items"`
+		Deduplicate *bool    `json:"deduplicate"`
+	}
+	if err := render.DecodeJSON(io.LimitReader(r.Body, maxRuleEditBodyBytes), &req); err != nil {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, ErrBadRequest)
+		return
+	}
+
+	dedup := true
+	if req.Deduplicate != nil {
+		dedup = *req.Deduplicate
+	}
+
+	added, res, err := editable.AppendItems(req.Items, dedup)
+	if err != nil {
+		writeProviderEditError(w, r, err)
+		return
+	}
+
+	render.JSON(w, r, render.M{
+		"added":    added,
+		"provider": res,
+	})
 }
 
 func parseRuleProviderName(next http.Handler) http.Handler {

@@ -1127,13 +1127,33 @@ func parseRules(rulesConfig []string, proxies map[string]C.Proxy, ruleProviders 
 		}
 
 		if format == "rules" { // only wrap top level rules
-			parsed = RW.NewRuleWrapper(parsed)
+			parsed = RW.NewRuleWrapperWithRaw(parsed, line)
 		}
 
 		rules = append(rules, parsed)
 	}
 
 	return rules, nil
+}
+
+// ParseRules parses and validates rule definitions against the given proxies, rule providers, and sub-rules.
+func ParseRules(rulesConfig []string, proxies map[string]C.Proxy, ruleProviders map[string]P.RuleProvider, subRules map[string][]C.Rule, format string) ([]C.Rule, error) {
+	return parseRules(rulesConfig, proxies, ruleProviders, subRules, format)
+}
+
+// ParseDNS parses and validates DNS configuration against the given rule providers.
+func ParseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS, error) {
+	return parseDNS(rawCfg, ruleProviders)
+}
+
+// ParseHosts parses and validates hosts configuration.
+func ParseHosts(rawCfg *RawConfig) (*trie.DomainTrie[resolver.HostValue], error) {
+	return parseHosts(rawCfg)
+}
+
+// ParseIPV6 adjusts IPv6-dependent fields in rawCfg according to host capabilities.
+func ParseIPV6(rawCfg *RawConfig) {
+	parseIPV6(rawCfg)
 }
 
 func parseHosts(cfg *RawConfig) (*trie.DomainTrie[resolver.HostValue], error) {

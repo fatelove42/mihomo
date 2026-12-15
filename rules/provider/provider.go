@@ -7,6 +7,7 @@ import (
 	"io"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/pool"
@@ -41,6 +42,7 @@ type providerForApi struct {
 	VehicleType string    `json:"vehicleType"`
 	UpdatedAt   time.Time `json:"updatedAt"`
 	Payload     []string  `json:"payload,omitempty"`
+	Editable    bool      `json:"editable,omitempty"`
 }
 
 type ruleStrategy interface {
@@ -87,7 +89,9 @@ func (bp *baseProvider) Strategy() any {
 type ruleSetProvider struct {
 	baseProvider
 	*resource.Fetcher[ruleStrategy]
-	format P.RuleFormat
+	format  P.RuleFormat
+	parse   common.ParseRuleFunc
+	editMux sync.Mutex
 }
 
 type RuleSetProvider struct {
@@ -114,6 +118,7 @@ func (rp *ruleSetProvider) MarshalJSON() ([]byte, error) {
 			Type:        rp.Type().String(),
 			UpdatedAt:   rp.UpdatedAt(),
 			VehicleType: rp.VehicleType().String(),
+			Editable:    rp.Editable(),
 		})
 }
 
@@ -128,11 +133,14 @@ func NewRuleSetProvider(name string, behavior P.RuleBehavior, format P.RuleForma
 			behavior: behavior,
 		},
 		format: format,
+		parse:  parse,
 	}
 
 	onUpdate := func(strategy ruleStrategy) {
 		rp.strategy = strategy
-		tunnel.RuleUpdateCallback().Emit(rp)
+		if tunnel != nil {
+			tunnel.RuleUpdateCallback().Emit(rp)
+		}
 	}
 
 	rp.strategy = newStrategy(behavior, parse)
@@ -194,7 +202,24 @@ func rulesParse(buf []byte, strategy ruleStrategy, format P.RuleFormat) (ruleStr
 			s = i + 1
 		} else {
 			s = len(buf)                                      // stop loop in next step
-			if firstLineLength == 0 && format == P.YamlRule { // no head or only one line body
+			if firstLineLength == 0 && format == P.YamlRule { // check if empty payload/rules list or single-line header
+				var full RulePayload
+				if err := yaml.Unmarshal(buf, &full); err == nil {
+					trim := bytes.TrimSpace(buf)
+					if bytes.Contains(trim, []byte("payload:")) || bytes.Contains(trim, []byte("rules:")) {
+						items := full.Payload
+						if len(items) == 0 {
+							items = full.Rules
+						}
+						for _, item := range items {
+							if item != "" {
+								strategy.Insert(item)
+							}
+						}
+						strategy.FinishInsert()
+						return strategy, nil
+					}
+				}
 				return nil, ErrNoPayload
 			}
 		}
