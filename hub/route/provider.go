@@ -7,6 +7,7 @@ import (
 
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
+	"github.com/metacubex/mihomo/hub/executor"
 	RP "github.com/metacubex/mihomo/rules/provider"
 	"github.com/metacubex/mihomo/tunnel"
 
@@ -116,6 +117,10 @@ func findProviderProxyByName(next http.Handler) http.Handler {
 func ruleProviderRouter() http.Handler {
 	r := chi.NewRouter()
 	r.Get("/", getRuleProviders)
+	r.Get("/raw", getRawRuleProviders)
+	if !embedMode {
+		r.Post("/", createLiveRuleProvider)
+	}
 	r.Route("/{name}", func(r chi.Router) {
 		r.Use(parseRuleProviderName, findRuleProviderByName)
 		r.Put("/", updateRuleProvider)
@@ -123,6 +128,7 @@ func ruleProviderRouter() http.Handler {
 		if !embedMode {
 			r.Put("/content", updateRuleProviderContent)
 			r.Post("/items", appendRuleProviderItems)
+			r.Delete("/", deleteLiveRuleProvider)
 		}
 	})
 	return r
@@ -247,6 +253,47 @@ func appendRuleProviderItems(w http.ResponseWriter, r *http.Request) {
 		"added":    added,
 		"provider": res,
 	})
+}
+
+func getRawRuleProviders(w http.ResponseWriter, r *http.Request) {
+	state, err := executor.GetRawRuleProviders()
+	if err != nil {
+		render.Status(r, http.StatusInternalServerError)
+		render.JSON(w, r, newError(err.Error()))
+		return
+	}
+	if embedMode {
+		state.Editable = false
+		state.Persistable = false
+		state.Reason = "editing rule providers is disabled in embed mode"
+	}
+	render.JSON(w, r, state)
+}
+
+func createLiveRuleProvider(w http.ResponseWriter, r *http.Request) {
+	var req executor.CreateRuleProviderRequest
+	if err := render.DecodeJSON(io.LimitReader(r.Body, maxRuleEditBodyBytes), &req); err != nil {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, ErrBadRequest)
+		return
+	}
+	state, err := executor.CreateLiveRuleProvider(req)
+	if err != nil {
+		writeExecutorEditError(w, r, err)
+		return
+	}
+	render.JSON(w, r, state)
+}
+
+func deleteLiveRuleProvider(w http.ResponseWriter, r *http.Request) {
+	name := r.Context().Value(CtxKeyProviderName).(string)
+	persist := r.URL.Query().Get("persist") != "false"
+	state, err := executor.DeleteLiveRuleProvider(name, persist)
+	if err != nil {
+		writeExecutorEditError(w, r, err)
+		return
+	}
+	render.JSON(w, r, state)
 }
 
 func parseRuleProviderName(next http.Handler) http.Handler {

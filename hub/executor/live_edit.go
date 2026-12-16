@@ -12,6 +12,10 @@ import (
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
+	P "github.com/metacubex/mihomo/constant/provider"
+	R "github.com/metacubex/mihomo/rules"
+	RB "github.com/metacubex/mihomo/rules/bundle"
+	RP "github.com/metacubex/mihomo/rules/provider"
 	"github.com/metacubex/mihomo/tunnel"
 )
 
@@ -959,4 +963,268 @@ func DeleteLiveProxyGroup(targetName string, persist bool) (*RawProxyGroupsState
 	nextGroups = append(nextGroups, rawCfg.ProxyGroup[idx+1:]...)
 
 	return applyProxyGroupsLocked(nextGroups, persist, "")
+}
+
+type RawRuleProvidersState struct {
+	Providers   map[string]map[string]any `json:"providers"`
+	Editable    bool                      `json:"editable"`
+	Persistable bool                      `json:"persistable"`
+	Path        string                    `json:"path,omitempty"`
+	Hash        string                    `json:"hash"`
+	Reason      string                    `json:"reason,omitempty"`
+}
+
+type CreateRuleProviderRequest struct {
+	Name     string         `json:"name"`
+	Provider map[string]any `json:"provider"`
+	Persist  *bool          `json:"persist,omitempty"`
+	Hash     string         `json:"hash,omitempty"`
+}
+
+// GetRawRuleProviders returns the raw rule-providers definitions from the active config.
+func GetRawRuleProviders() (*RawRuleProvidersState, error) {
+	editMux.Lock()
+	defer editMux.Unlock()
+
+	path, baseBytes, persistable, reason, err := loadBaseConfigBytes()
+	if err != nil {
+		return nil, err
+	}
+	rawCfg, err := config.UnmarshalRawConfig(baseBytes)
+	if err != nil {
+		return nil, err
+	}
+	provs := rawCfg.RuleProvider
+	if provs == nil {
+		provs = map[string]map[string]any{}
+	}
+	return &RawRuleProvidersState{
+		Providers:   provs,
+		Editable:    true,
+		Persistable: persistable,
+		Path:        path,
+		Hash:        config.ContentHash(baseBytes),
+		Reason:      reason,
+	}, nil
+}
+
+// CreateLiveRuleProvider creates a new rule-provider, initializes it, persists to config.yaml, and hot-applies it.
+func CreateLiveRuleProvider(req CreateRuleProviderRequest) (*RawRuleProvidersState, error) {
+	editMux.Lock()
+	defer editMux.Unlock()
+
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return nil, fmt.Errorf("%w: rule-provider name is required", ErrValidation)
+	}
+	if len(req.Provider) == 0 {
+		return nil, fmt.Errorf("%w: rule-provider definition cannot be empty", ErrValidation)
+	}
+
+	path, baseBytes, persistable, reason, err := loadBaseConfigBytes()
+	if err != nil {
+		return nil, err
+	}
+	if req.Hash != "" && req.Hash != config.ContentHash(baseBytes) {
+		return nil, ErrConflict
+	}
+
+	persist := true
+	if req.Persist != nil {
+		persist = *req.Persist
+	}
+	if persist && !persistable {
+		return nil, fmt.Errorf("%w: %s", ErrNotPersistable, reason)
+	}
+
+	rawCfg, err := config.UnmarshalRawConfig(baseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+	if rawCfg.RuleProvider == nil {
+		rawCfg.RuleProvider = map[string]map[string]any{}
+	}
+	if _, exists := rawCfg.RuleProvider[name]; exists {
+		return nil, fmt.Errorf("%w: rule-provider %q already exists", ErrValidation, name)
+	}
+	if _, exists := tunnel.RuleProviders()[name]; exists {
+		return nil, fmt.Errorf("%w: rule-provider %q already exists", ErrValidation, name)
+	}
+
+	// Parse & validate the new rule provider first
+	RP.SetTunnel(tunnel.Tunnel)
+	newRP, err := RP.ParseRuleProvider(name, req.Provider, R.ParseRule, RB.MakeBundleFile)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+
+	// If it's a local file provider whose file doesn't exist yet, initialize an empty valid file on disk
+	if tp, _ := req.Provider["type"].(string); strings.EqualFold(tp, "file") {
+		if rawPath, _ := req.Provider["path"].(string); rawPath != "" {
+			resolved := C.Path.Resolve(rawPath)
+			if C.Path.IsSafePath(resolved) {
+				if _, statErr := os.Stat(resolved); os.IsNotExist(statErr) {
+					fmtStr, _ := req.Provider["format"].(string)
+					var initContent []byte
+					if fmtStr == "" || strings.EqualFold(fmtStr, "yaml") {
+						initContent = []byte("payload: []\n")
+					} else {
+						initContent = []byte("")
+					}
+					if writeErr := config.AtomicWriteFile(resolved, initContent, 0o644); writeErr != nil {
+						return nil, writeErr
+					}
+				}
+			}
+		}
+	}
+
+	if err := newRP.Initial(); err != nil {
+		if closer, ok := newRP.(interface{ Close() error }); ok {
+			_ = closer.Close()
+		}
+		return nil, fmt.Errorf("%w: initial rule-provider %q failed: %v", ErrValidation, name, err)
+	}
+
+	nextRawProviders := make(map[string]map[string]any, len(rawCfg.RuleProvider)+1)
+	for k, v := range rawCfg.RuleProvider {
+		nextRawProviders[k] = v
+	}
+	nextRawProviders[name] = req.Provider
+
+	var nextBytes []byte
+	if persist {
+		nextBytes, err = config.PatchYAMLRuleProviders(baseBytes, nextRawProviders)
+		if err != nil {
+			if closer, ok := newRP.(interface{ Close() error }); ok {
+				_ = closer.Close()
+			}
+			return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+		}
+		if err = config.AtomicWriteFile(path, nextBytes, 0o644); err != nil {
+			if closer, ok := newRP.(interface{ Close() error }); ok {
+				_ = closer.Close()
+			}
+			return nil, err
+		}
+		configSourceMux.Lock()
+		activeRawBytes = append([]byte(nil), nextBytes...)
+		configSourceMux.Unlock()
+	} else {
+		nextBytes = baseBytes
+	}
+
+	curProviders := tunnel.RuleProviders()
+	nextProviders := make(map[string]P.RuleProvider, len(curProviders)+1)
+	for k, v := range curProviders {
+		nextProviders[k] = v
+	}
+	nextProviders[name] = newRP
+
+	tunnel.UpdateRules(tunnel.Rules(), tunnel.SubRules(), nextProviders)
+
+	return &RawRuleProvidersState{
+		Providers:   nextRawProviders,
+		Editable:    true,
+		Persistable: persistable,
+		Path:        path,
+		Hash:        config.ContentHash(nextBytes),
+		Reason:      reason,
+	}, nil
+}
+
+// DeleteLiveRuleProvider removes an unreferenced rule-provider, persists to config.yaml, and hot-applies it.
+func DeleteLiveRuleProvider(name string, persist bool) (*RawRuleProvidersState, error) {
+	editMux.Lock()
+	defer editMux.Unlock()
+
+	path, baseBytes, persistable, reason, err := loadBaseConfigBytes()
+	if err != nil {
+		return nil, err
+	}
+	if persist && !persistable {
+		return nil, fmt.Errorf("%w: %s", ErrNotPersistable, reason)
+	}
+
+	rawCfg, err := config.UnmarshalRawConfig(baseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+
+	curProviders := tunnel.RuleProviders()
+	oldRP, existsInMem := curProviders[name]
+	_, existsInCfg := rawCfg.RuleProvider[name]
+	if !existsInMem && !existsInCfg {
+		return nil, fmt.Errorf("%w: rule-provider %q not found", ErrValidation, name)
+	}
+
+	// Ensure no active rule or sub-rule still references this rule-provider
+	for i, r := range tunnel.Rules() {
+		for _, pn := range r.ProviderNames() {
+			if pn == name {
+				return nil, fmt.Errorf("%w: rule[%d] still references rule-provider %q", ErrValidation, i+1, name)
+			}
+		}
+	}
+	for srName, srList := range tunnel.SubRules() {
+		for i, r := range srList {
+			for _, pn := range r.ProviderNames() {
+				if pn == name {
+					return nil, fmt.Errorf("%w: sub-rule[%s][%d] still references rule-provider %q", ErrValidation, srName, i+1, name)
+				}
+			}
+		}
+	}
+
+	nextProviders := make(map[string]P.RuleProvider, len(curProviders))
+	for k, v := range curProviders {
+		if k != name {
+			nextProviders[k] = v
+		}
+	}
+
+	// Also verify DNS config doesn't reference rule-set:<name>
+	config.ParseIPV6(rawCfg)
+	if _, err := config.ParseDNS(rawCfg, nextProviders); err != nil {
+		return nil, fmt.Errorf("%w: DNS configuration still references rule-provider %q: %v", ErrValidation, name, err)
+	}
+
+	nextRawProviders := make(map[string]map[string]any, len(rawCfg.RuleProvider))
+	for k, v := range rawCfg.RuleProvider {
+		if k != name {
+			nextRawProviders[k] = v
+		}
+	}
+
+	var nextBytes []byte
+	if persist {
+		nextBytes, err = config.PatchYAMLRuleProviders(baseBytes, nextRawProviders)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+		}
+		if err = config.AtomicWriteFile(path, nextBytes, 0o644); err != nil {
+			return nil, err
+		}
+		configSourceMux.Lock()
+		activeRawBytes = append([]byte(nil), nextBytes...)
+		configSourceMux.Unlock()
+	} else {
+		nextBytes = baseBytes
+	}
+
+	tunnel.UpdateRules(tunnel.Rules(), tunnel.SubRules(), nextProviders)
+	if oldRP != nil {
+		if closer, ok := oldRP.(interface{ Close() error }); ok {
+			_ = closer.Close()
+		}
+	}
+
+	return &RawRuleProvidersState{
+		Providers:   nextRawProviders,
+		Editable:    true,
+		Persistable: persistable,
+		Path:        path,
+		Hash:        config.ContentHash(nextBytes),
+		Reason:      reason,
+	}, nil
 }

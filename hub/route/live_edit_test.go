@@ -229,6 +229,33 @@ rules:
 	_, exists = tunnel.Proxies()["CustomGroup"]
 	require.False(t, exists)
 
+	// Rule provider live CRUD: GET /providers/rules/raw, POST /providers/rules, DELETE /providers/rules/{name}
+	rec = doReq("GET", "/providers/rules/raw", nil)
+	require.Equal(t, 200, rec.Code)
+
+	rec = doReq("POST", "/providers/rules", map[string]any{
+		"name": "new-local-list",
+		"provider": map[string]any{
+			"type":     "file",
+			"behavior": "domain",
+			"format":   "text",
+			"path":     "./new-local.list",
+		},
+	})
+	require.Equal(t, 200, rec.Code)
+	_, rpExists := tunnel.RuleProviders()["new-local-list"]
+	require.True(t, rpExists)
+
+	// Deleting a referenced rule-provider must fail with 400
+	rec = doReq("DELETE", "/providers/rules/local-direct", nil)
+	require.Equal(t, 400, rec.Code)
+
+	// Deleting an unreferenced rule-provider succeeds
+	rec = doReq("DELETE", "/providers/rules/new-local-list", nil)
+	require.Equal(t, 200, rec.Code)
+	_, rpExists = tunnel.RuleProviders()["new-local-list"]
+	require.False(t, rpExists)
+
 	// Embed mode disables write routes
 	SetEmbedMode(true)
 	hEmbed := router(false, "secret123", "", Cors{AllowOrigins: []string{"*"}})

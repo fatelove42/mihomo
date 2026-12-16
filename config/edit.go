@@ -628,3 +628,38 @@ func PatchYAMLProxyGroups(configBytes []byte, groups []map[string]any) ([]byte, 
 
 	return encodeYAMLDoc(doc)
 }
+
+// PatchYAMLRuleProviders updates only the top-level `rule-providers` mapping in a YAML config while preserving comments and other keys.
+func PatchYAMLRuleProviders(configBytes []byte, providers map[string]map[string]any) ([]byte, error) {
+	doc, root, err := parseRootMapping(configBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	idx := findMapKeyIndex(root, "rule-providers")
+	if idx >= 0 {
+		existing := root.Content[idx+1]
+		if existing.Kind == yaml.AliasNode {
+			return nil, errors.New("rule-providers uses a YAML alias and cannot be edited safely in-place")
+		}
+	}
+
+	var mapNode yaml.Node
+	if err := mapNode.Encode(providers); err != nil {
+		return nil, fmt.Errorf("encode rule-providers: %w", err)
+	}
+	if idx >= 0 {
+		existing := root.Content[idx+1]
+		mapNode.HeadComment = existing.HeadComment
+		mapNode.LineComment = existing.LineComment
+		mapNode.FootComment = existing.FootComment
+		root.Content[idx+1] = &mapNode
+	} else {
+		root.Content = append(root.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "rule-providers"},
+			&mapNode,
+		)
+	}
+
+	return encodeYAMLDoc(doc)
+}
