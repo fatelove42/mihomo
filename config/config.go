@@ -1136,6 +1136,11 @@ func parseRules(rulesConfig []string, proxies map[string]C.Proxy, ruleProviders 
 	return rules, nil
 }
 
+// ParseProxies parses and validates proxies, proxy-providers, and proxy-groups.
+func ParseProxies(rawCfg *RawConfig) (map[string]C.Proxy, map[string]P.ProxyProvider, error) {
+	return parseProxies(rawCfg)
+}
+
 // ParseRules parses and validates rule definitions against the given proxies, rule providers, and sub-rules.
 func ParseRules(rulesConfig []string, proxies map[string]C.Proxy, ruleProviders map[string]P.RuleProvider, subRules map[string][]C.Rule, format string) ([]C.Rule, error) {
 	return parseRules(rulesConfig, proxies, ruleProviders, subRules, format)

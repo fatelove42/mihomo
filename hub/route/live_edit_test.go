@@ -182,6 +182,53 @@ rules:
 	rec = doReq("GET", "/dns/records", nil)
 	require.Equal(t, 200, rec.Code)
 
+	// Proxy group live CRUD: GET /group/raw, POST /group, PUT /group/{name}, DELETE /group/{name}
+	rec = doReq("GET", "/group/raw", nil)
+	require.Equal(t, 200, rec.Code)
+
+	rec = doReq("POST", "/group", map[string]any{
+		"group": map[string]any{
+			"name":    "CustomGroup",
+			"type":    "select",
+			"proxies": []string{"DIRECT", "REJECT"},
+		},
+		"position": "top",
+	})
+	require.Equal(t, 200, rec.Code)
+	_, exists := tunnel.Proxies()["CustomGroup"]
+	require.True(t, exists)
+
+	// Update group
+	rec = doReq("PUT", "/group/CustomGroup", map[string]any{
+		"group": map[string]any{
+			"name":    "CustomGroup",
+			"type":    "select",
+			"proxies": []string{"REJECT", "DIRECT"},
+		},
+	})
+	require.Equal(t, 200, rec.Code)
+
+	// Reference CustomGroup in a rule, then verify DELETE is blocked
+	rec = doReq("POST", "/rules/insert", map[string]any{
+		"rule":     "DOMAIN,ref-check.local,CustomGroup",
+		"position": "top",
+	})
+	require.Equal(t, 200, rec.Code)
+
+	rec = doReq("DELETE", "/group/CustomGroup", nil)
+	require.Equal(t, 400, rec.Code)
+
+	// Remove referencing rule, then DELETE succeeds
+	rec = doReq("PUT", "/rules", map[string]any{
+		"rules": []string{"RULE-SET,local-direct,DIRECT", "MATCH,REJECT"},
+	})
+	require.Equal(t, 200, rec.Code)
+
+	rec = doReq("DELETE", "/group/CustomGroup", nil)
+	require.Equal(t, 200, rec.Code)
+	_, exists = tunnel.Proxies()["CustomGroup"]
+	require.False(t, exists)
+
 	// Embed mode disables write routes
 	SetEmbedMode(true)
 	hEmbed := router(false, "secret123", "", Cors{AllowOrigins: []string{"*"}})

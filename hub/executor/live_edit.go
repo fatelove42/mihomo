@@ -4,9 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 
+	"github.com/metacubex/mihomo/component/profile"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
@@ -676,4 +678,285 @@ func QuickAddDNSPolicy(req QuickDNSPolicyRequest) (*DNSPoliciesState, error) {
 	}
 
 	return updateDNSPoliciesLocked(updateReq)
+}
+
+type RawProxyGroupsState struct {
+	Groups             []map[string]any `json:"groups"`
+	AvailableProxies   []string         `json:"availableProxies"`
+	AvailableProviders []string         `json:"availableProviders"`
+	Editable           bool             `json:"editable"`
+	Persistable        bool             `json:"persistable"`
+	Path               string           `json:"path,omitempty"`
+	Hash               string           `json:"hash"`
+	Reason             string           `json:"reason,omitempty"`
+}
+
+type SaveProxyGroupRequest struct {
+	Group    map[string]any `json:"group"`
+	Position string         `json:"position,omitempty"` // "top" | "bottom"
+	Persist  *bool          `json:"persist,omitempty"`
+	Hash     string         `json:"hash,omitempty"`
+}
+
+func buildRawProxyGroupsState(path string, baseBytes []byte, persistable bool, reason string, rawCfg *config.RawConfig) *RawProxyGroupsState {
+	groups := rawCfg.ProxyGroup
+	if groups == nil {
+		groups = []map[string]any{}
+	}
+
+	availableProxies := []string{"DIRECT", "REJECT", "REJECT-DROP", "PASS"}
+	seen := map[string]struct{}{
+		"DIRECT":      {},
+		"REJECT":      {},
+		"REJECT-DROP": {},
+		"PASS":        {},
+	}
+	for _, g := range groups {
+		if name, ok := g["name"].(string); ok && name != "" {
+			if _, dup := seen[name]; !dup {
+				seen[name] = struct{}{}
+				availableProxies = append(availableProxies, name)
+			}
+		}
+	}
+	for _, p := range rawCfg.Proxy {
+		if name, ok := p["name"].(string); ok && name != "" {
+			if _, dup := seen[name]; !dup {
+				seen[name] = struct{}{}
+				availableProxies = append(availableProxies, name)
+			}
+		}
+	}
+
+	availableProviders := make([]string, 0, len(rawCfg.ProxyProvider))
+	for name := range rawCfg.ProxyProvider {
+		availableProviders = append(availableProviders, name)
+	}
+	sort.Strings(availableProviders)
+
+	return &RawProxyGroupsState{
+		Groups:             groups,
+		AvailableProxies:   availableProxies,
+		AvailableProviders: availableProviders,
+		Editable:           true,
+		Persistable:        persistable,
+		Path:               path,
+		Hash:               config.ContentHash(baseBytes),
+		Reason:             reason,
+	}
+}
+
+// GetRawProxyGroups returns the current proxy-groups definitions and metadata.
+func GetRawProxyGroups() (*RawProxyGroupsState, error) {
+	editMux.Lock()
+	defer editMux.Unlock()
+
+	path, baseBytes, persistable, reason, err := loadBaseConfigBytes()
+	if err != nil {
+		return nil, err
+	}
+	rawCfg, err := config.UnmarshalRawConfig(baseBytes)
+	if err != nil {
+		return nil, err
+	}
+	return buildRawProxyGroupsState(path, baseBytes, persistable, reason, rawCfg), nil
+}
+
+func applyProxyGroupsLocked(nextGroups []map[string]any, persist bool, expectedHash string) (*RawProxyGroupsState, error) {
+	path, baseBytes, persistable, reason, err := loadBaseConfigBytes()
+	if err != nil {
+		return nil, err
+	}
+	if expectedHash != "" && expectedHash != config.ContentHash(baseBytes) {
+		return nil, ErrConflict
+	}
+	if persist && !persistable {
+		return nil, fmt.Errorf("%w: %s", ErrNotPersistable, reason)
+	}
+
+	rawCfg, err := config.UnmarshalRawConfig(baseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+	rawCfg.ProxyGroup = nextGroups
+
+	// Validate proxies, proxy-groups (DAG cycle check, member existence), and verify all active rules still resolve
+	newProxies, newProviders, err := config.ParseProxies(rawCfg)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+
+	curRules := currentLiveRawRules()
+	ruleProviders := tunnel.RuleProviders()
+	subRules := tunnel.SubRules()
+	if _, err := config.ParseRules(curRules, newProxies, ruleProviders, subRules, "rules"); err != nil {
+		return nil, fmt.Errorf("%w: active rules reference missing proxy group: %v", ErrValidation, err)
+	}
+
+	var nextBytes []byte
+	if persist {
+		nextBytes, err = config.PatchYAMLProxyGroups(baseBytes, nextGroups)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+		}
+		if err = config.AtomicWriteFile(path, nextBytes, 0o644); err != nil {
+			return nil, err
+		}
+		configSourceMux.Lock()
+		activeRawBytes = append([]byte(nil), nextBytes...)
+		configSourceMux.Unlock()
+	} else {
+		if !config.IsAgeEncrypted(baseBytes) {
+			if patched, patchErr := config.PatchYAMLProxyGroups(baseBytes, nextGroups); patchErr == nil {
+				nextBytes = patched
+				configSourceMux.Lock()
+				activeRawBytes = append([]byte(nil), patched...)
+				configSourceMux.Unlock()
+			}
+		}
+		if len(nextBytes) == 0 {
+			nextBytes = baseBytes
+		}
+	}
+
+	// Initialize providers and preserve saved selector choices before swapping live proxies
+	loadProvider(newProviders)
+	if profile.StoreSelected.Load() {
+		patchSelectGroup(newProxies)
+	}
+
+	mux.Lock()
+	updateProxies(newProxies, newProviders)
+	mux.Unlock()
+
+	return buildRawProxyGroupsState(path, nextBytes, persistable, reason, rawCfg), nil
+}
+
+// CreateLiveProxyGroup adds a new proxy group, persists it, and hot-applies it.
+func CreateLiveProxyGroup(req SaveProxyGroupRequest) (*RawProxyGroupsState, error) {
+	editMux.Lock()
+	defer editMux.Unlock()
+
+	if len(req.Group) == 0 {
+		return nil, fmt.Errorf("%w: proxy group payload cannot be empty", ErrValidation)
+	}
+	name, _ := req.Group["name"].(string)
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, fmt.Errorf("%w: proxy group name is required", ErrValidation)
+	}
+	req.Group["name"] = name
+
+	_, baseBytes, _, _, err := loadBaseConfigBytes()
+	if err != nil {
+		return nil, err
+	}
+	rawCfg, err := config.UnmarshalRawConfig(baseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+
+	for _, existing := range rawCfg.ProxyGroup {
+		if n, _ := existing["name"].(string); n == name {
+			return nil, fmt.Errorf("%w: proxy group %q already exists", ErrValidation, name)
+		}
+	}
+
+	persist := true
+	if req.Persist != nil {
+		persist = *req.Persist
+	}
+
+	nextGroups := make([]map[string]any, 0, len(rawCfg.ProxyGroup)+1)
+	if strings.EqualFold(strings.TrimSpace(req.Position), "top") {
+		nextGroups = append(nextGroups, req.Group)
+		nextGroups = append(nextGroups, rawCfg.ProxyGroup...)
+	} else {
+		nextGroups = append(nextGroups, rawCfg.ProxyGroup...)
+		nextGroups = append(nextGroups, req.Group)
+	}
+
+	return applyProxyGroupsLocked(nextGroups, persist, req.Hash)
+}
+
+// UpdateLiveProxyGroup updates an existing proxy group by name, persists it, and hot-applies it.
+func UpdateLiveProxyGroup(targetName string, req SaveProxyGroupRequest) (*RawProxyGroupsState, error) {
+	editMux.Lock()
+	defer editMux.Unlock()
+
+	if len(req.Group) == 0 {
+		return nil, fmt.Errorf("%w: proxy group payload cannot be empty", ErrValidation)
+	}
+	newName, _ := req.Group["name"].(string)
+	newName = strings.TrimSpace(newName)
+	if newName == "" {
+		newName = targetName
+	}
+	req.Group["name"] = newName
+
+	_, baseBytes, _, _, err := loadBaseConfigBytes()
+	if err != nil {
+		return nil, err
+	}
+	rawCfg, err := config.UnmarshalRawConfig(baseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+
+	idx := -1
+	for i, existing := range rawCfg.ProxyGroup {
+		if n, _ := existing["name"].(string); n == targetName {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil, fmt.Errorf("%w: proxy group %q not found in config", ErrValidation, targetName)
+	}
+
+	nextGroups := append([]map[string]any(nil), rawCfg.ProxyGroup...)
+	nextGroups[idx] = req.Group
+
+	persist := true
+	if req.Persist != nil {
+		persist = *req.Persist
+	}
+
+	return applyProxyGroupsLocked(nextGroups, persist, req.Hash)
+}
+
+// DeleteLiveProxyGroup deletes a proxy group if no active rules or other groups reference it.
+func DeleteLiveProxyGroup(targetName string, persist bool) (*RawProxyGroupsState, error) {
+	editMux.Lock()
+	defer editMux.Unlock()
+
+	if targetName == "GLOBAL" {
+		return nil, fmt.Errorf("%w: built-in GLOBAL group cannot be deleted", ErrValidation)
+	}
+
+	_, baseBytes, _, _, err := loadBaseConfigBytes()
+	if err != nil {
+		return nil, err
+	}
+	rawCfg, err := config.UnmarshalRawConfig(baseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+
+	idx := -1
+	for i, existing := range rawCfg.ProxyGroup {
+		if n, _ := existing["name"].(string); n == targetName {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil, fmt.Errorf("%w: proxy group %q not found in config", ErrValidation, targetName)
+	}
+
+	nextGroups := make([]map[string]any, 0, len(rawCfg.ProxyGroup)-1)
+	nextGroups = append(nextGroups, rawCfg.ProxyGroup[:idx]...)
+	nextGroups = append(nextGroups, rawCfg.ProxyGroup[idx+1:]...)
+
+	return applyProxyGroupsLocked(nextGroups, persist, "")
 }

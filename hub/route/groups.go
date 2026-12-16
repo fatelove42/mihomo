@@ -2,6 +2,7 @@ package route
 
 import (
 	"context"
+	"io"
 	"strconv"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/profile/cachefile"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/tunnel"
 
 	"github.com/metacubex/chi"
@@ -19,11 +21,19 @@ import (
 func groupRouter() http.Handler {
 	r := chi.NewRouter()
 	r.Get("/", getGroups)
+	r.Get("/raw", getRawGroups)
+	if !embedMode {
+		r.Post("/", createLiveGroup)
+	}
 
 	r.Route("/{name}", func(r chi.Router) {
 		r.Use(parseProxyName, findProxyByName)
 		r.Get("/", getGroup)
 		r.Get("/delay", getGroupDelay)
+		if !embedMode {
+			r.Put("/", updateLiveGroup)
+			r.Delete("/", deleteLiveGroup)
+		}
 	})
 	return r
 }
@@ -91,4 +101,61 @@ func getGroupDelay(w http.ResponseWriter, r *http.Request) {
 	}
 
 	render.JSON(w, r, dm)
+}
+
+func getRawGroups(w http.ResponseWriter, r *http.Request) {
+	state, err := executor.GetRawProxyGroups()
+	if err != nil {
+		render.Status(r, http.StatusInternalServerError)
+		render.JSON(w, r, newError(err.Error()))
+		return
+	}
+	if embedMode {
+		state.Editable = false
+		state.Persistable = false
+		state.Reason = "editing proxy groups is disabled in embed mode"
+	}
+	render.JSON(w, r, state)
+}
+
+func createLiveGroup(w http.ResponseWriter, r *http.Request) {
+	var req executor.SaveProxyGroupRequest
+	if err := render.DecodeJSON(io.LimitReader(r.Body, maxRuleEditBodyBytes), &req); err != nil {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, ErrBadRequest)
+		return
+	}
+	state, err := executor.CreateLiveProxyGroup(req)
+	if err != nil {
+		writeExecutorEditError(w, r, err)
+		return
+	}
+	render.JSON(w, r, state)
+}
+
+func updateLiveGroup(w http.ResponseWriter, r *http.Request) {
+	name := r.Context().Value(CtxKeyProxyName).(string)
+	var req executor.SaveProxyGroupRequest
+	if err := render.DecodeJSON(io.LimitReader(r.Body, maxRuleEditBodyBytes), &req); err != nil {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, ErrBadRequest)
+		return
+	}
+	state, err := executor.UpdateLiveProxyGroup(name, req)
+	if err != nil {
+		writeExecutorEditError(w, r, err)
+		return
+	}
+	render.JSON(w, r, state)
+}
+
+func deleteLiveGroup(w http.ResponseWriter, r *http.Request) {
+	name := r.Context().Value(CtxKeyProxyName).(string)
+	persist := r.URL.Query().Get("persist") != "false"
+	state, err := executor.DeleteLiveProxyGroup(name, persist)
+	if err != nil {
+		writeExecutorEditError(w, r, err)
+		return
+	}
+	render.JSON(w, r, state)
 }

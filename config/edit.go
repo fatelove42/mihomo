@@ -593,3 +593,38 @@ func BuildHostsMap(entries []HostEntry) map[string]any {
 	}
 	return m
 }
+
+// PatchYAMLProxyGroups updates only the top-level `proxy-groups` sequence in a YAML config while preserving comments and other keys.
+func PatchYAMLProxyGroups(configBytes []byte, groups []map[string]any) ([]byte, error) {
+	doc, root, err := parseRootMapping(configBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	idx := findMapKeyIndex(root, "proxy-groups")
+	if idx >= 0 {
+		existing := root.Content[idx+1]
+		if existing.Kind == yaml.AliasNode {
+			return nil, errors.New("proxy-groups uses a YAML alias and cannot be edited safely in-place")
+		}
+	}
+
+	var seqNode yaml.Node
+	if err := seqNode.Encode(groups); err != nil {
+		return nil, fmt.Errorf("encode proxy-groups: %w", err)
+	}
+	if idx >= 0 {
+		existing := root.Content[idx+1]
+		seqNode.HeadComment = existing.HeadComment
+		seqNode.LineComment = existing.LineComment
+		seqNode.FootComment = existing.FootComment
+		root.Content[idx+1] = &seqNode
+	} else {
+		root.Content = append(root.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "proxy-groups"},
+			&seqNode,
+		)
+	}
+
+	return encodeYAMLDoc(doc)
+}
