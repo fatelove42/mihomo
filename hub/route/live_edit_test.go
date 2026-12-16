@@ -3,6 +3,7 @@ package route
 import (
 	"bytes"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -255,6 +256,49 @@ rules:
 	require.Equal(t, 200, rec.Code)
 	_, rpExists = tunnel.RuleProviders()["new-local-list"]
 	require.False(t, rpExists)
+
+	// GET /rules/meta
+	rec = doReq("GET", "/rules/meta", nil)
+	require.Equal(t, 200, rec.Code)
+	var metaResp struct {
+		RuleTypes []string `json:"ruleTypes"`
+		SubRules  []string `json:"subRules"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &metaResp))
+	require.GreaterOrEqual(t, len(metaResp.RuleTypes), 36)
+
+	// GET /geodata/geosite/match
+	rec = doReq("GET", "/geodata/geosite/match?domain=example.com", nil)
+	require.Equal(t, 200, rec.Code)
+
+	// POST /connections/probe against a real local TCP listener
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	tcpPort := ln.Addr().(*net.TCPAddr).Port
+	rec = doReq("POST", "/connections/probe", map[string]any{
+		"ip":      "127.0.0.1",
+		"port":    tcpPort,
+		"proxies": []string{"DIRECT", "NON_EXISTENT"},
+		"timeout": 2000,
+	})
+	require.Equal(t, 200, rec.Code)
+	var probeResp struct {
+		Results []connectionProbeResult `json:"results"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &probeResp))
+	require.Len(t, probeResp.Results, 2)
+	require.True(t, probeResp.Results[0].OK)
+	require.False(t, probeResp.Results[1].OK)
 
 	// Embed mode disables write routes
 	SetEmbedMode(true)

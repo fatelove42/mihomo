@@ -3,6 +3,7 @@ package route
 import (
 	"errors"
 	"io"
+	"sort"
 	"time"
 
 	"github.com/metacubex/mihomo/constant"
@@ -20,6 +21,7 @@ func ruleRouter() http.Handler {
 	r := chi.NewRouter()
 	r.Get("/", getRules)
 	r.Get("/raw", getRawRules)
+	r.Get("/meta", getRulesMeta)
 	if !embedMode { // disallow update/patch rules in embed mode
 		r.Patch("/disable", disableRules)
 		r.Put("/", updateLiveRules)
@@ -145,6 +147,29 @@ func insertLiveRule(w http.ResponseWriter, r *http.Request) {
 	}
 
 	render.JSON(w, r, result)
+}
+
+func getRulesMeta(w http.ResponseWriter, r *http.Request) {
+	subRulesMap := tunnel.SubRules()
+	subRuleNames := make([]string, 0, len(subRulesMap))
+	for name := range subRulesMap {
+		subRuleNames = append(subRuleNames, name)
+	}
+	sort.Strings(subRuleNames)
+
+	render.JSON(w, r, render.M{
+		"subRules": subRuleNames,
+		"ruleTypes": []string{
+			"DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX", "DOMAIN-WILDCARD",
+			"GEOSITE", "GEOIP", "SRC-GEOIP", "IP-ASN", "SRC-IP-ASN",
+			"IP-CIDR", "IP-CIDR6", "SRC-IP-CIDR", "IP-SUFFIX", "SRC-IP-SUFFIX",
+			"DST-PORT", "SRC-PORT", "IN-PORT", "DSCP",
+			"PROCESS-NAME", "PROCESS-PATH", "PROCESS-NAME-REGEX", "PROCESS-PATH-REGEX",
+			"PROCESS-NAME-WILDCARD", "PROCESS-PATH-WILDCARD",
+			"NETWORK", "UID", "IN-TYPE", "IN-USER", "IN-NAME", "REMATCH-NAME",
+			"RULE-SET", "SUB-RULE", "AND", "OR", "NOT", "MATCH",
+		},
+	})
 }
 
 // disableRules disable or enable rules by their indexes.

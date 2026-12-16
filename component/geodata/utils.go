@@ -2,7 +2,10 @@ package geodata
 
 import (
 	"fmt"
+	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/common/singleflight"
 	"github.com/metacubex/mihomo/component/geodata/router"
@@ -14,7 +17,19 @@ var (
 	geoMode        bool
 	geoLoaderName  = "memconservative"
 	geoSiteMatcher = "succinct"
+
+	geoSiteGeneration atomic.Uint64
+	loadedGeoSiteMu   sync.RWMutex
+	loadedGeoSiteMap  = map[string]router.DomainMatcher{}
 )
+
+func init() {
+	geoSiteGeneration.Store(1)
+}
+
+func GeoSiteGeneration() uint64 {
+	return geoSiteGeneration.Load()
+}
 
 //  geoLoaderName = "standard"
 
@@ -146,6 +161,9 @@ func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
 		}
 		return nil, err
 	}
+	loadedGeoSiteMu.Lock()
+	loadedGeoSiteMap[matcherName] = matcher
+	loadedGeoSiteMu.Unlock()
 	if not {
 		matcher = router.NewNotDomainMatcherGroup(matcher)
 	}
@@ -195,6 +213,36 @@ func LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
 func ClearGeoSiteCache() {
 	loadGeoSiteMatcherListSF.Reset()
 	loadGeoSiteMatcherSF.Reset()
+	loadedGeoSiteMu.Lock()
+	loadedGeoSiteMap = map[string]router.DomainMatcher{}
+	loadedGeoSiteMu.Unlock()
+	geoSiteGeneration.Add(1)
+}
+
+// MatchLoadedGeoSites returns sorted loaded GeoSite codes that match the given domain.
+func MatchLoadedGeoSites(domain string) []string {
+	domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if domain == "" {
+		return []string{}
+	}
+	loadedGeoSiteMu.RLock()
+	matched := make([]string, 0)
+	for code, matcher := range loadedGeoSiteMap {
+		if matcher != nil && matcher.ApplyDomain(domain) {
+			matched = append(matched, code)
+		}
+	}
+	loadedGeoSiteMu.RUnlock()
+	sort.Strings(matched)
+	return matched
+}
+
+// IsGeoSiteCodeLoaded reports whether a GeoSite code is currently cached in memory.
+func IsGeoSiteCodeLoaded(code string) bool {
+	loadedGeoSiteMu.RLock()
+	_, ok := loadedGeoSiteMap[strings.ToLower(code)]
+	loadedGeoSiteMu.RUnlock()
+	return ok
 }
 
 func ClearGeoIPCache() {
