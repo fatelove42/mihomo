@@ -109,34 +109,52 @@ func scanGeoSiteCodesFromFile(path string) ([]string, error) {
 	return codes, nil
 }
 
-// ListGeoSiteCodes returns all GeoSite category codes present in local GeoSite.dat, cached by file mtime+size.
+// ListGeoSiteCodes returns all GeoSite category codes present in local GeoSite.dat or MRS catalog.
 func ListGeoSiteCodes(query string, limit int) ([]GeoSiteCatalogItem, int, error) {
+	var codes []string
 	path := C.Path.GeoSite()
-	stat, err := os.Stat(path)
-	if err != nil {
-		return nil, 0, err
+	if stat, err := os.Stat(path); err == nil {
+		geoSiteCatalogMu.RLock()
+		cached := geoSiteCatalogPath == path &&
+			geoSiteCatalogMod.Equal(stat.ModTime()) &&
+			geoSiteCatalogSize == stat.Size() &&
+			len(geoSiteCatalogCodes) > 0
+		codes = geoSiteCatalogCodes
+		geoSiteCatalogMu.RUnlock()
+
+		if !cached {
+			if scanned, scanErr := scanGeoSiteCodesFromFile(path); scanErr == nil {
+				geoSiteCatalogMu.Lock()
+				geoSiteCatalogPath = path
+				geoSiteCatalogMod = stat.ModTime()
+				geoSiteCatalogSize = stat.Size()
+				geoSiteCatalogCodes = scanned
+				codes = scanned
+				geoSiteCatalogMu.Unlock()
+			}
+		}
 	}
 
-	geoSiteCatalogMu.RLock()
-	cached := geoSiteCatalogPath == path &&
-		geoSiteCatalogMod.Equal(stat.ModTime()) &&
-		geoSiteCatalogSize == stat.Size() &&
-		len(geoSiteCatalogCodes) > 0
-	codes := geoSiteCatalogCodes
-	geoSiteCatalogMu.RUnlock()
-
-	if !cached {
-		scanned, err := scanGeoSiteCodesFromFile(path)
-		if err != nil {
-			return nil, 0, err
+	if MrsMode() || len(codes) == 0 {
+		mrsCodes := listLocalMrsGeoSiteCodes()
+		if len(codes) == 0 {
+			codes = mrsCodes
+		} else {
+			seen := make(map[string]struct{}, len(codes)+len(mrsCodes))
+			merged := make([]string, 0, len(codes)+len(mrsCodes))
+			for _, c := range codes {
+				seen[c] = struct{}{}
+				merged = append(merged, c)
+			}
+			for _, c := range mrsCodes {
+				if _, ok := seen[c]; !ok {
+					seen[c] = struct{}{}
+					merged = append(merged, c)
+				}
+			}
+			sort.Strings(merged)
+			codes = merged
 		}
-		geoSiteCatalogMu.Lock()
-		geoSiteCatalogPath = path
-		geoSiteCatalogMod = stat.ModTime()
-		geoSiteCatalogSize = stat.Size()
-		geoSiteCatalogCodes = scanned
-		codes = scanned
-		geoSiteCatalogMu.Unlock()
 	}
 
 	q := strings.ToLower(strings.TrimSpace(query))
@@ -200,6 +218,36 @@ func InspectGeoSiteCode(code string, query string, limit int) (*GeoSiteInspectRe
 	}
 	if limit > 500 {
 		limit = 500
+	}
+
+	if MrsMode() {
+		clean := strings.TrimPrefix(code, "!")
+		buf, err := loadOrFetchMrsBytes("geosite", clean)
+		if err != nil {
+			return nil, err
+		}
+		matcher, err := parseMrsDomainMatcher(buf)
+		if err != nil {
+			return nil, err
+		}
+		q := strings.ToLower(strings.TrimSpace(query))
+		samples := make([]string, 0, limit)
+		matcher.Dump(func(key string) bool {
+			if len(samples) >= limit {
+				return false
+			}
+			if q == "" || strings.Contains(strings.ToLower(key), q) {
+				samples = append(samples, key)
+			}
+			return true
+		})
+		return &GeoSiteInspectResult{
+			Code:       clean,
+			Count:      matcher.Count(),
+			Attributes: []string{},
+			Samples:    samples,
+			Loaded:     IsGeoSiteCodeLoaded(clean),
+		}, nil
 	}
 
 	geoLoader, err := GetGeoDataLoader(geoLoaderName)

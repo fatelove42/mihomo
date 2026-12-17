@@ -102,6 +102,16 @@ type QuickDNSPolicyRequest struct {
 	ClearCache *bool    `json:"clearCache,omitempty"`
 }
 
+func writeConfigWithSync(path string, data []byte) error {
+	if err := config.AtomicWriteFile(path, data, 0o644); err != nil {
+		return err
+	}
+	if syncPath := strings.TrimSpace(os.Getenv("CONFIG_SYNC_PATH")); syncPath != "" && syncPath != path {
+		_ = config.AtomicWriteFile(syncPath, data, 0o644)
+	}
+	return nil
+}
+
 func resolveConfigSource() (path string, buf []byte, persistable bool, reason string) {
 	configSourceMux.RLock()
 	cfgPath := activeConfigPath
@@ -213,7 +223,7 @@ func updateLiveRulesLocked(rules []string, persist bool, expectedHash string) (*
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrValidation, err)
 		}
-		if err = config.AtomicWriteFile(path, newFileBuf, 0o644); err != nil {
+		if err = writeConfigWithSync(path, newFileBuf); err != nil {
 			return nil, err
 		}
 		configSourceMux.Lock()
@@ -528,7 +538,7 @@ func updateDNSPoliciesLocked(req UpdateDNSPoliciesRequest) (*DNSPoliciesState, e
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrValidation, err)
 		}
-		if err = config.AtomicWriteFile(path, nextBytes, 0o644); err != nil {
+		if err = writeConfigWithSync(path, nextBytes); err != nil {
 			return nil, err
 		}
 		configSourceMux.Lock()
@@ -803,7 +813,7 @@ func applyProxyGroupsLocked(nextGroups []map[string]any, persist bool, expectedH
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrValidation, err)
 		}
-		if err = config.AtomicWriteFile(path, nextBytes, 0o644); err != nil {
+		if err = writeConfigWithSync(path, nextBytes); err != nil {
 			return nil, err
 		}
 		configSourceMux.Lock()
@@ -1066,7 +1076,12 @@ func CreateLiveRuleProvider(req CreateRuleProviderRequest) (*RawRuleProvidersSta
 				if _, statErr := os.Stat(resolved); os.IsNotExist(statErr) {
 					fmtStr, _ := req.Provider["format"].(string)
 					var initContent []byte
-					if fmtStr == "" || strings.EqualFold(fmtStr, "yaml") {
+					if strings.EqualFold(fmtStr, "mrs") {
+						initContent, err = RP.EncodeEmptyMrs(newRP.Behavior())
+						if err != nil {
+							return nil, fmt.Errorf("%w: cannot initialize empty mrs for behavior %s: %v", ErrValidation, newRP.Behavior().String(), err)
+						}
+					} else if fmtStr == "" || strings.EqualFold(fmtStr, "yaml") {
 						initContent = []byte("payload: []\n")
 					} else {
 						initContent = []byte("")
@@ -1101,7 +1116,7 @@ func CreateLiveRuleProvider(req CreateRuleProviderRequest) (*RawRuleProvidersSta
 			}
 			return nil, fmt.Errorf("%w: %v", ErrValidation, err)
 		}
-		if err = config.AtomicWriteFile(path, nextBytes, 0o644); err != nil {
+		if err = writeConfigWithSync(path, nextBytes); err != nil {
 			if closer, ok := newRP.(interface{ Close() error }); ok {
 				_ = closer.Close()
 			}
@@ -1202,7 +1217,7 @@ func DeleteLiveRuleProvider(name string, persist bool) (*RawRuleProvidersState, 
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrValidation, err)
 		}
-		if err = config.AtomicWriteFile(path, nextBytes, 0o644); err != nil {
+		if err = writeConfigWithSync(path, nextBytes); err != nil {
 			return nil, err
 		}
 		configSourceMux.Lock()

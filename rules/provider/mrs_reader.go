@@ -64,6 +64,12 @@ func rulesMrsParse(buf []byte, strategy ruleStrategy) (ruleStrategy, error) {
 			}
 		}
 
+		if count == 0 {
+			strategy.Reset()
+			strategy.FinishInsert()
+			return strategy, nil
+		}
+
 		err = _strategy.FromMrs(reader, int(count))
 		return strategy, err
 	} else {

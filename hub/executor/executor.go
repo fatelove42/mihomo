@@ -170,6 +170,12 @@ func GetGeneral() *config.General {
 		GeodataMode:       geodata.GeodataMode(),
 		GeodataLoader:     geodata.LoaderName(),
 		GeositeMatcher:    geodata.SiteMatcherName(),
+		MrsMode:           geodata.MrsMode(),
+		MrsUrl: config.MrsUrl{
+			GeoSite: geodata.MrsGeoSiteURL(),
+			GeoIp:   geodata.MrsGeoIPURL(),
+			Dir:     geodata.MrsDir(),
+		},
 		TCPConcurrent:     dialer.GetTcpConcurrent(),
 		FindProcessMode:   tunnel.FindProcessMode(),
 		Sniffing:          tunnel.IsSniffing(),
@@ -419,6 +425,10 @@ func updateGeneral(general *config.General, logging bool) {
 	iface.FlushCache()
 
 	geodata.SetGeodataMode(general.GeodataMode)
+	geodata.SetMrsMode(general.MrsMode)
+	geodata.SetMrsGeoSiteURL(general.MrsUrl.GeoSite)
+	geodata.SetMrsGeoIPURL(general.MrsUrl.GeoIp)
+	geodata.SetMrsDir(general.MrsUrl.Dir)
 	geodata.SetLoader(general.GeodataLoader)
 	geodata.SetSiteMatcher(general.GeositeMatcher)
 	geodata.SetGeoIpUrl(general.GeoXUrl.GeoIp)

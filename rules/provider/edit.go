@@ -55,7 +55,9 @@ func (rp *ruleSetProvider) Editable() bool {
 		return false
 	}
 	if rp.format != P.YamlRule && rp.format != P.TextRule {
-		return false
+		if !(rp.format == P.MrsRule && (rp.behavior == P.Domain || rp.behavior == P.IPCIDR)) {
+			return false
+		}
 	}
 	path := rp.Fetcher.Vehicle().Path()
 	return path != "" && C.Path.IsSafePath(path)
@@ -356,6 +358,17 @@ func (rp *ruleSetProvider) GetContent() (*RuleProviderContent, error) {
 		return nil, err
 	}
 
+	if rp.format == P.MrsRule {
+		items := rp.dumpMrsItemsLocked()
+		content := ""
+		if len(items) > 0 {
+			content = strings.Join(items, "\n") + "\n"
+		}
+		state := rp.buildState(buf, items)
+		state.Content = content
+		return state, nil
+	}
+
 	numbered, err := extractProviderItemsStrict(buf, rp.format)
 	items := make([]string, 0, len(numbered))
 	if err == nil {
@@ -390,12 +403,71 @@ func (rp *ruleSetProvider) applyBytesLocked(newBuf []byte, expectedHash string) 
 	return rp.buildState(newBuf, items), nil
 }
 
+func (rp *ruleSetProvider) dumpMrsItemsLocked() []string {
+	items := make([]string, 0)
+	if ms, ok := rp.strategy.(mrsRuleStrategy); ok {
+		ms.DumpMrs(func(key string) bool {
+			items = append(items, key)
+			return true
+		})
+	}
+	return items
+}
+
+func (rp *ruleSetProvider) applyMrsItemsLocked(items []string, expectedHash string) (*RuleProviderContent, error) {
+	if expectedHash != "" {
+		curBuf, err := rp.readCurrentFile()
+		if err != nil {
+			return nil, err
+		}
+		if hashBytes(curBuf) != expectedHash {
+			return nil, ErrProviderConflict
+		}
+	}
+
+	textBuf := []byte(strings.Join(items, "\n"))
+	validated, err := ValidateRuleProviderContent(textBuf, rp.behavior, P.TextRule, rp.parse)
+	if err != nil {
+		return nil, err
+	}
+
+	mrsBuf, err := EncodeItemsToMrs(validated, rp.behavior)
+	if err != nil {
+		return nil, err
+	}
+
+	if _, _, err := rp.Fetcher.SideUpdate(mrsBuf); err != nil {
+		return nil, err
+	}
+
+	dumped := rp.dumpMrsItemsLocked()
+	state := rp.buildState(mrsBuf, dumped)
+	if len(dumped) > 0 {
+		state.Content = strings.Join(dumped, "\n") + "\n"
+	} else {
+		state.Content = ""
+	}
+	return state, nil
+}
+
 func (rp *ruleSetProvider) UpdateRawContent(content string, expectedHash string) (*RuleProviderContent, error) {
 	if !rp.Editable() {
 		return nil, ErrProviderNotEditable
 	}
 	rp.editMux.Lock()
 	defer rp.editMux.Unlock()
+
+	if rp.format == P.MrsRule {
+		numbered, err := extractProviderItemsStrict([]byte(content), P.TextRule)
+		if err != nil {
+			return nil, err
+		}
+		items := make([]string, 0, len(numbered))
+		for _, item := range numbered {
+			items = append(items, item.text)
+		}
+		return rp.applyMrsItemsLocked(items, expectedHash)
+	}
 
 	return rp.applyBytesLocked([]byte(content), expectedHash)
 }
@@ -432,6 +504,8 @@ func (rp *ruleSetProvider) UpdateItems(items []string, expectedHash string) (*Ru
 		}
 	case P.TextRule:
 		newBuf = formatTextProviderItems(curBuf, cleaned)
+	case P.MrsRule:
+		return rp.applyMrsItemsLocked(cleaned, "")
 	default:
 		return nil, ErrInvalidFormat
 	}
@@ -451,16 +525,27 @@ func (rp *ruleSetProvider) AppendItems(newItems []string, deduplicate bool) (int
 		return 0, nil, err
 	}
 
-	existingNumbered, err := extractProviderItemsStrict(curBuf, rp.format)
-	if err != nil {
-		return 0, nil, err
-	}
-
-	items := make([]string, 0, len(existingNumbered)+len(newItems))
-	seen := make(map[string]struct{}, len(existingNumbered))
-	for _, item := range existingNumbered {
-		items = append(items, item.text)
-		seen[item.text] = struct{}{}
+	var items []string
+	var seen map[string]struct{}
+	if rp.format == P.MrsRule {
+		existing := rp.dumpMrsItemsLocked()
+		items = make([]string, 0, len(existing)+len(newItems))
+		seen = make(map[string]struct{}, len(existing))
+		for _, item := range existing {
+			items = append(items, item)
+			seen[item] = struct{}{}
+		}
+	} else {
+		existingNumbered, err := extractProviderItemsStrict(curBuf, rp.format)
+		if err != nil {
+			return 0, nil, err
+		}
+		items = make([]string, 0, len(existingNumbered)+len(newItems))
+		seen = make(map[string]struct{}, len(existingNumbered))
+		for _, item := range existingNumbered {
+			items = append(items, item.text)
+			seen[item.text] = struct{}{}
+		}
 	}
 
 	addedItems := make([]string, 0, len(newItems))
@@ -501,6 +586,12 @@ func (rp *ruleSetProvider) AppendItems(newItems []string, deduplicate bool) (int
 			sb.WriteByte('\n')
 		}
 		newBuf = []byte(sb.String())
+	case P.MrsRule:
+		state, err := rp.applyMrsItemsLocked(items, "")
+		if err != nil {
+			return 0, nil, err
+		}
+		return len(addedItems), state, nil
 	default:
 		return 0, nil, ErrInvalidFormat
 	}

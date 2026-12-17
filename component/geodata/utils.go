@@ -110,6 +110,10 @@ func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
 		matcherName += "@" + attrs.String()
 	}
 	matcher, err, shared := loadGeoSiteMatcherSF.Do(matcherName, func() (router.DomainMatcher, error) {
+		if MrsMode() {
+			log.Infoln("Load GeoSite MRS rule: %s", matcherName)
+			return loadMrsGeoSiteMatcher(matcherName)
+		}
 		log.Infoln("Load GeoSite rule: %s", matcherName)
 		domains, err, shared := loadGeoSiteMatcherListSF.Do(listName, func() ([]*router.Domain, error) {
 			geoLoader, err := GetGeoDataLoader(geoLoaderName)
@@ -186,6 +190,10 @@ func LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
 	country = strings.ToLower(country)
 
 	matcher, err, shared := loadGeoIPMatcherSF.Do(country, func() (router.IPMatcher, error) {
+		if MrsMode() {
+			log.Infoln("Load GeoIP MRS rule: %s", country)
+			return loadMrsGeoIPMatcher(country, false)
+		}
 		log.Infoln("Load GeoIP rule: %s", country)
 		geoLoader, err := GetGeoDataLoader(geoLoaderName)
 		if err != nil {

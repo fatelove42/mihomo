@@ -59,6 +59,8 @@ type General struct {
 	GeodataMode       bool                    `json:"geodata-mode"`
 	GeodataLoader     string                  `json:"geodata-loader"`
 	GeositeMatcher    string                  `json:"geosite-matcher"`
+	MrsMode           bool                    `json:"mrs-mode"`
+	MrsUrl            MrsUrl                  `json:"mrs-url"`
 	TCPConcurrent     bool                    `json:"tcp-concurrent"`
 	FindProcessMode   process.FindProcessMode `json:"find-process-mode"`
 	Sniffing          bool                    `json:"sniffing"`
@@ -96,6 +98,13 @@ type GeoXUrl struct {
 	Mmdb    string `json:"mmdb"`
 	ASN     string `json:"asn"`
 	GeoSite string `json:"geo-site"`
+}
+
+// MrsUrl config
+type MrsUrl struct {
+	GeoSite string `yaml:"geosite" json:"geosite"`
+	GeoIp   string `yaml:"geoip" json:"geoip"`
+	Dir     string `yaml:"dir" json:"dir"`
 }
 
 // Controller config
@@ -442,6 +451,8 @@ type RawConfig struct {
 	GeodataMode                   bool                    `yaml:"geodata-mode" json:"geodata-mode"`
 	GeodataLoader                 string                  `yaml:"geodata-loader" json:"geodata-loader"`
 	GeositeMatcher                string                  `yaml:"geosite-matcher" json:"geosite-matcher"`
+	MrsMode                       bool                    `yaml:"mrs-mode" json:"mrs-mode"`
+	MrsUrl                        MrsUrl                  `yaml:"mrs-url" json:"mrs-url"`
 	TCPConcurrent                 bool                    `yaml:"tcp-concurrent" json:"tcp-concurrent"`
 	FindProcessMode               process.FindProcessMode `yaml:"find-process-mode" json:"find-process-mode"`
 	GlobalClientFingerprint       string                  `yaml:"global-client-fingerprint" json:"global-client-fingerprint"`
@@ -798,6 +809,8 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
 		GeodataMode:       cfg.GeodataMode,
 		GeodataLoader:     cfg.GeodataLoader,
 		GeositeMatcher:    cfg.GeositeMatcher,
+		MrsMode:           cfg.MrsMode,
+		MrsUrl:            cfg.MrsUrl,
 		TCPConcurrent:     cfg.TCPConcurrent,
 		FindProcessMode:   cfg.FindProcessMode,
 		GlobalUA:          cfg.GlobalUA,

@@ -49,7 +49,7 @@ func (g *GEOIP) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, str
 		return g.isLan(ip), g.adapter
 	}
 
-	if geodata.GeodataMode() {
+	if geodata.GeodataMode() || geodata.MrsMode() {
 		if g.isSourceIP {
 			if slices.Contains(metadata.SrcGeoIP, g.country) {
 				return true, g.adapter
@@ -105,7 +105,7 @@ func (g *GEOIP) MatchIp(ip netip.Addr) bool {
 		return g.isLan(ip)
 	}
 
-	if geodata.GeodataMode() {
+	if geodata.GeodataMode() || geodata.MrsMode() {
 		matcher, err := g.getIPMatcher()
 		if err != nil {
 			return false
@@ -131,7 +131,7 @@ func (g dnsFallbackFilter) MatchIp(ip netip.Addr) bool {
 		return !g.isLan(ip)
 	}
 
-	if geodata.GeodataMode() {
+	if geodata.GeodataMode() || geodata.MrsMode() {
 		matcher, err := g.getIPMatcher()
 		if err != nil {
 			return false
@@ -172,7 +172,7 @@ func (g *GEOIP) GetCountry() string {
 }
 
 func (g *GEOIP) GetIPMatcher() (router.IPMatcher, error) {
-	if geodata.GeodataMode() {
+	if geodata.GeodataMode() || geodata.MrsMode() {
 		return g.getIPMatcher()
 	}
 	return nil, errors.New("not geodata mode")
@@ -219,7 +219,7 @@ func NewGEOIP(country string, adapter string, isSrc, noResolveIP bool) (*GEOIP, 
 		return nil, err
 	}
 
-	if geodata.GeodataMode() {
+	if geodata.GeodataMode() || geodata.MrsMode() {
 		geoIPMatcher, err := geoip.getIPMatcher() // test load
 		if err != nil {
 			return nil, err
