@@ -109,6 +109,32 @@ func scanGeoSiteCodesFromFile(path string) ([]string, error) {
 	return codes, nil
 }
 
+func fuzzyMatchScore(code, q string) int {
+	if q == "" {
+		return 0
+	}
+	if code == q {
+		return 0
+	}
+	if strings.HasPrefix(code, q) {
+		return 1
+	}
+	if strings.Contains(code, q) {
+		return 2
+	}
+	// Subsequence fuzzy match (e.g. "ytb" -> "youtube", "msft" -> "microsoft")
+	qi := 0
+	for i := 0; i < len(code) && qi < len(q); i++ {
+		if code[i] == q[qi] {
+			qi++
+		}
+	}
+	if qi == len(q) {
+		return 3
+	}
+	return -1
+}
+
 // ListGeoSiteCodes returns all GeoSite category codes present in local GeoSite.dat or MRS catalog.
 func ListGeoSiteCodes(query string, limit int) ([]GeoSiteCatalogItem, int, error) {
 	var codes []string
@@ -158,36 +184,51 @@ func ListGeoSiteCodes(query string, limit int) ([]GeoSiteCatalogItem, int, error
 	}
 
 	q := strings.ToLower(strings.TrimSpace(query))
+	type scoredItem struct {
+		item  GeoSiteCatalogItem
+		score int
+	}
 	initCap := len(codes)
 	if initCap > 128 {
 		initCap = 128
 	}
-	items := make([]GeoSiteCatalogItem, 0, initCap)
+	scored := make([]scoredItem, 0, initCap)
 	totalMatched := 0
 
-	// Prioritize loaded items first when query is empty
 	for _, code := range codes {
-		if q != "" && !strings.Contains(code, q) {
+		score := fuzzyMatchScore(code, q)
+		if score < 0 {
 			continue
 		}
 		totalMatched++
-		items = append(items, GeoSiteCatalogItem{
-			Code:   code,
-			Loaded: IsGeoSiteCodeLoaded(code),
+		scored = append(scored, scoredItem{
+			item: GeoSiteCatalogItem{
+				Code:   code,
+				Loaded: IsGeoSiteCodeLoaded(code),
+			},
+			score: score,
 		})
 	}
 
-	if q == "" {
-		sort.SliceStable(items, func(i, j int) bool {
-			if items[i].Loaded != items[j].Loaded {
-				return items[i].Loaded
-			}
-			return items[i].Code < items[j].Code
-		})
-	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		if scored[i].score != scored[j].score {
+			return scored[i].score < scored[j].score
+		}
+		if scored[i].item.Loaded != scored[j].item.Loaded {
+			return scored[i].item.Loaded
+		}
+		if q != "" && len(scored[i].item.Code) != len(scored[j].item.Code) {
+			return len(scored[i].item.Code) < len(scored[j].item.Code)
+		}
+		return scored[i].item.Code < scored[j].item.Code
+	})
 
-	if limit > 0 && len(items) > limit {
-		items = items[:limit]
+	if limit > 0 && len(scored) > limit {
+		scored = scored[:limit]
+	}
+	items := make([]GeoSiteCatalogItem, len(scored))
+	for i, s := range scored {
+		items[i] = s.item
 	}
 	return items, totalMatched, nil
 }

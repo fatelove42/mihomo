@@ -334,6 +334,15 @@ func listLocalMrsGeoSiteCodes() []string {
 	for _, c := range popularMrsGeoSiteCodes {
 		seen[c] = struct{}{}
 	}
+	indexPath := filepath.Join(C.Path.Resolve(mrsDir), "geosite-index.txt")
+	if raw, err := os.ReadFile(indexPath); err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			code := strings.ToLower(strings.TrimSpace(line))
+			if code != "" && !strings.HasPrefix(code, "#") {
+				seen[code] = struct{}{}
+			}
+		}
+	}
 	dir := filepath.Join(C.Path.Resolve(mrsDir), "geosite")
 	if entries, err := os.ReadDir(dir); err == nil {
 		for _, e := range entries {
