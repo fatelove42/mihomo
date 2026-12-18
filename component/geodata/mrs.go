@@ -367,3 +367,50 @@ func listLocalMrsGeoSiteCodes() []string {
 	sort.Strings(out)
 	return out
 }
+
+// MatchAllMrsGeoSites scans all locally cached .mrs files in mrsDir/geosite and returns sorted codes that match the domain.
+func MatchAllMrsGeoSites(domain string) []string {
+	domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if domain == "" {
+		return []string{}
+	}
+
+	matchedSet := map[string]struct{}{}
+	for _, code := range MatchLoadedGeoSites(domain) {
+		matchedSet[code] = struct{}{}
+	}
+
+	dir := filepath.Join(C.Path.Resolve(mrsDir), "geosite")
+	entries, err := os.ReadDir(dir)
+	if err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".mrs") {
+				continue
+			}
+			code := strings.TrimSuffix(strings.ToLower(e.Name()), ".mrs")
+			if code == "" {
+				continue
+			}
+			if _, already := matchedSet[code]; already {
+				continue
+			}
+			if IsGeoSiteCodeLoaded(code) {
+				continue
+			}
+			buf, readErr := os.ReadFile(filepath.Join(dir, e.Name()))
+			if readErr != nil || len(buf) == 0 {
+				continue
+			}
+			if m, parseErr := parseMrsDomainMatcher(buf); parseErr == nil && m.ApplyDomain(domain) {
+				matchedSet[code] = struct{}{}
+			}
+		}
+	}
+
+	out := make([]string, 0, len(matchedSet))
+	for k := range matchedSet {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}

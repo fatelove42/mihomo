@@ -49,10 +49,19 @@ func matchGeoSiteDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	matched := geodata.MatchLoadedGeoSites(domain)
+	all := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("all")), "true") ||
+		strings.TrimSpace(r.URL.Query().Get("all")) == "1"
+
+	var matched []string
+	if all && geodata.MrsMode() {
+		matched = geodata.MatchAllMrsGeoSites(domain)
+	} else {
+		matched = geodata.MatchLoadedGeoSites(domain)
+	}
 	render.JSON(w, r, render.M{
 		"domain":  domain,
 		"matched": matched,
+		"scope":   map[bool]string{true: "all", false: "loaded"}[all && geodata.MrsMode()],
 	})
 }
 
