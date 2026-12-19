@@ -156,3 +156,37 @@ rules:
 	_, err = config.Parse(diskBytes)
 	require.NoError(t, err)
 }
+
+func TestConfigSyncPathResolutionAndWrite(t *testing.T) {
+	oldSync := GetConfigSyncPath()
+	defer SetConfigSyncPath(oldSync)
+	t.Setenv("CONFIG_SYNC_PATH", "")
+
+	root := t.TempDir()
+	runDir := filepath.Join(root, "run")
+	profilesDir := filepath.Join(root, "profiles")
+	require.NoError(t, os.MkdirAll(runDir, 0o755))
+	require.NoError(t, os.MkdirAll(profilesDir, 0o755))
+
+	activePath := filepath.Join(runDir, "config.yaml")
+	localProfile := filepath.Join(profilesDir, "local.yaml")
+
+	// 1. Zero-config Nikki auto-sync when ../profiles/local.yaml exists
+	SetConfigSyncPath("")
+	require.Equal(t, "", resolveConfigSyncPath(activePath))
+	require.NoError(t, os.WriteFile(localProfile, []byte("mode: rule\n"), 0o644))
+	require.Equal(t, localProfile, resolveConfigSyncPath(activePath))
+	require.NoError(t, writeConfigWithSync(activePath, []byte("mode: global\n")))
+	synced, err := os.ReadFile(localProfile)
+	require.NoError(t, err)
+	require.Equal(t, "mode: global\n", string(synced))
+
+	// 2. Explicit config-sync-path (relative and absolute) overrides default
+	SetConfigSyncPath("../profiles/custom.yaml")
+	customProfile := filepath.Join(profilesDir, "custom.yaml")
+	require.Equal(t, customProfile, resolveConfigSyncPath(activePath))
+	require.NoError(t, writeConfigWithSync(activePath, []byte("mode: direct\n")))
+	syncedCustom, err := os.ReadFile(customProfile)
+	require.NoError(t, err)
+	require.Equal(t, "mode: direct\n", string(syncedCustom))
+}
