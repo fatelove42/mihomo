@@ -176,6 +176,7 @@ func GetGeneral() *config.General {
 			GeoIp:   geodata.MrsGeoIPURL(),
 			Dir:     geodata.MrsDir(),
 		},
+		ConfigSyncPath:    GetConfigSyncPath(),
 		TCPConcurrent:     dialer.GetTcpConcurrent(),
 		FindProcessMode:   tunnel.FindProcessMode(),
 		Sniffing:          tunnel.IsSniffing(),
@@ -429,6 +430,7 @@ func updateGeneral(general *config.General, logging bool) {
 	geodata.SetMrsGeoSiteURL(general.MrsUrl.GeoSite)
 	geodata.SetMrsGeoIPURL(general.MrsUrl.GeoIp)
 	geodata.SetMrsDir(general.MrsUrl.Dir)
+	SetConfigSyncPath(general.ConfigSyncPath)
 	geodata.SetLoader(general.GeodataLoader)
 	geodata.SetSiteMatcher(general.GeositeMatcher)
 	geodata.SetGeoIpUrl(general.GeoXUrl.GeoIp)

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -30,7 +31,23 @@ var (
 	configSourceMux  sync.RWMutex
 	activeConfigPath string
 	activeRawBytes   []byte
+	configSyncPath   string
 )
+
+// SetConfigSyncPath configures an optional secondary file path to mirror persisted config writes.
+func SetConfigSyncPath(path string) {
+	configSourceMux.Lock()
+	configSyncPath = strings.TrimSpace(path)
+	configSourceMux.Unlock()
+}
+
+// GetConfigSyncPath returns the currently configured config-sync-path value.
+func GetConfigSyncPath() string {
+	configSourceMux.RLock()
+	p := configSyncPath
+	configSourceMux.RUnlock()
+	return p
+}
 
 // SetActiveConfigSource records the currently loaded configuration source for live editing.
 func SetActiveConfigSource(path string, rawBytes []byte) {
@@ -102,11 +119,40 @@ type QuickDNSPolicyRequest struct {
 	ClearCache *bool    `json:"clearCache,omitempty"`
 }
 
+func resolveConfigSyncPath(activePath string) string {
+	syncPath := GetConfigSyncPath()
+	if syncPath == "" {
+		syncPath = strings.TrimSpace(os.Getenv("CONFIG_SYNC_PATH"))
+	}
+	if syncPath != "" {
+		if !filepath.IsAbs(syncPath) && activePath != "" {
+			syncPath = filepath.Join(filepath.Dir(activePath), syncPath)
+		}
+		syncPath = filepath.Clean(syncPath)
+		if syncPath != filepath.Clean(activePath) {
+			return syncPath
+		}
+		return ""
+	}
+
+	// Zero-config Nikki default: if active config is <dir>/run/config.yaml and <dir>/profiles/local.yaml exists, sync to it.
+	if activePath != "" {
+		runDir := filepath.Dir(filepath.Clean(activePath))
+		if filepath.Base(runDir) == "run" {
+			candidate := filepath.Join(filepath.Dir(runDir), "profiles", "local.yaml")
+			if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+				return candidate
+			}
+		}
+	}
+	return ""
+}
+
 func writeConfigWithSync(path string, data []byte) error {
 	if err := config.AtomicWriteFile(path, data, 0o644); err != nil {
 		return err
 	}
-	if syncPath := strings.TrimSpace(os.Getenv("CONFIG_SYNC_PATH")); syncPath != "" && syncPath != path {
+	if syncPath := resolveConfigSyncPath(path); syncPath != "" && syncPath != path {
 		_ = config.AtomicWriteFile(syncPath, data, 0o644)
 	}
 	return nil

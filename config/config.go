@@ -61,6 +61,7 @@ type General struct {
 	GeositeMatcher    string                  `json:"geosite-matcher"`
 	MrsMode           bool                    `json:"mrs-mode"`
 	MrsUrl            MrsUrl                  `json:"mrs-url"`
+	ConfigSyncPath    string                  `json:"config-sync-path"`
 	TCPConcurrent     bool                    `json:"tcp-concurrent"`
 	FindProcessMode   process.FindProcessMode `json:"find-process-mode"`
 	Sniffing          bool                    `json:"sniffing"`
@@ -453,6 +454,7 @@ type RawConfig struct {
 	GeositeMatcher                string                  `yaml:"geosite-matcher" json:"geosite-matcher"`
 	MrsMode                       bool                    `yaml:"mrs-mode" json:"mrs-mode"`
 	MrsUrl                        MrsUrl                  `yaml:"mrs-url" json:"mrs-url"`
+	ConfigSyncPath                string                  `yaml:"config-sync-path" json:"config-sync-path"`
 	TCPConcurrent                 bool                    `yaml:"tcp-concurrent" json:"tcp-concurrent"`
 	FindProcessMode               process.FindProcessMode `yaml:"find-process-mode" json:"find-process-mode"`
 	GlobalClientFingerprint       string                  `yaml:"global-client-fingerprint" json:"global-client-fingerprint"`
@@ -811,6 +813,7 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
 		GeositeMatcher:    cfg.GeositeMatcher,
 		MrsMode:           cfg.MrsMode,
 		MrsUrl:            cfg.MrsUrl,
+		ConfigSyncPath:    cfg.ConfigSyncPath,
 		TCPConcurrent:     cfg.TCPConcurrent,
 		FindProcessMode:   cfg.FindProcessMode,
 		GlobalUA:          cfg.GlobalUA,
