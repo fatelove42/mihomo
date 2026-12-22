@@ -69,7 +69,7 @@ func closeWrite(writer io.Closer) error {
 var halfCloseTimeout atomic.Int64
 
 func init() {
-	halfCloseTimeout.Store(int64(30 * time.Second))
+	halfCloseTimeout.Store(int64(600 * time.Second))
 }
 
 // HalfCloseTimeout returns the idle timeout applied after one side of a Relay
