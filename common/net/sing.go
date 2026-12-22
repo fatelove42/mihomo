@@ -3,6 +3,8 @@ package net
 import (
 	"io"
 	"net"
+	"sync/atomic"
+	"time"
 
 	"github.com/metacubex/mihomo/common/net/deadline"
 
@@ -64,6 +66,51 @@ func closeWrite(writer io.Closer) error {
 	return writer.Close()
 }
 
+var halfCloseTimeout atomic.Int64
+
+func init() {
+	halfCloseTimeout.Store(int64(30 * time.Second))
+}
+
+// HalfCloseTimeout returns the idle timeout applied after one side of a Relay
+// reaches EOF cleanly and half-closes the peer.
+func HalfCloseTimeout() time.Duration {
+	return time.Duration(halfCloseTimeout.Load())
+}
+
+// SetHalfCloseTimeout sets the half-close idle timeout for Relay (<= 0 disables it).
+func SetHalfCloseTimeout(d time.Duration) {
+	halfCloseTimeout.Store(int64(d))
+}
+
+// relayActivityConn wraps a net.Conn as a ReadCounter/WriteCounter without
+// implementing ReaderWithUpstream/WriterWithUpstream so bufio.Copy registers
+// the activity callback while still unwrapping down to syscall.Conn for splice.
+type relayActivityConn struct {
+	net.Conn
+	activity *atomic.Int64
+}
+
+func (c *relayActivityConn) Upstream() any {
+	return c.Conn
+}
+
+func (c *relayActivityConn) UnwrapReader() (io.Reader, []CountFunc) {
+	return c.Conn, []CountFunc{func(n int64) {
+		if n > 0 {
+			c.activity.Store(time.Now().UnixNano())
+		}
+	}}
+}
+
+func (c *relayActivityConn) UnwrapWriter() (io.Writer, []CountFunc) {
+	return c.Conn, []CountFunc{func(n int64) {
+		if n > 0 {
+			c.activity.Store(time.Now().UnixNano())
+		}
+	}}
+}
+
 // Relay copies between left and right bidirectionally.
 // like [bufio.CopyConn] but remove unneeded [context.Context] handle and the cost of [task.Group]
 func Relay(leftConn, rightConn net.Conn) {
@@ -72,20 +119,63 @@ func Relay(leftConn, rightConn net.Conn) {
 		_ = rightConn.Close()
 	}()
 
+	var leftActivity atomic.Int64
+	var rightActivity atomic.Int64
+	now := time.Now().UnixNano()
+	leftActivity.Store(now)
+	rightActivity.Store(now)
+
+	leftWrapped := &relayActivityConn{Conn: leftConn, activity: &leftActivity}
+	rightWrapped := &relayActivityConn{Conn: rightConn, activity: &rightActivity}
+
+	var halfClosed atomic.Bool
+	done := make(chan struct{})
+	defer close(done)
+
+	startHalfCloseGuard := func(target net.Conn, activity *atomic.Int64) {
+		timeout := HalfCloseTimeout()
+		if timeout <= 0 || !halfClosed.CompareAndSwap(false, true) {
+			return
+		}
+		go func() {
+			timer := time.NewTimer(timeout)
+			defer timer.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-timer.C:
+					last := time.Unix(0, activity.Load())
+					remaining := timeout - time.Since(last)
+					if remaining <= 0 {
+						_ = target.SetReadDeadline(time.Now())
+						_ = target.Close()
+						return
+					}
+					timer.Reset(remaining)
+				}
+			}
+		}()
+	}
+
 	ch := make(chan struct{})
 	go func() {
-		_, err := bufio.Copy(leftConn, rightConn)
+		_, err := bufio.Copy(leftWrapped, rightWrapped)
 		if err == nil {
 			_ = closeWrite(leftConn)
+			leftActivity.Store(time.Now().UnixNano())
+			startHalfCloseGuard(leftConn, &leftActivity)
 		} else {
 			_ = leftConn.Close()
 		}
 		close(ch)
 	}()
 
-	_, err := bufio.Copy(rightConn, leftConn)
+	_, err := bufio.Copy(rightWrapped, leftWrapped)
 	if err == nil {
 		_ = closeWrite(rightConn)
+		rightActivity.Store(time.Now().UnixNano())
+		startHalfCloseGuard(rightConn, &rightActivity)
 	} else {
 		_ = rightConn.Close()
 	}
